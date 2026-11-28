@@ -382,7 +382,11 @@ class RemoteControlThread(QtCore.QThread):
             data_str = data.decode().strip()
             if data_str:
                 # Ваша логика обработки команд
-                self.process_command(data_str)
+                # за один recv могут прийти несколько команд (например, pose и speed подряд) - по строкам
+                for line in data_str.split("\n"):
+                    line = line.strip()
+                    if line:
+                        self.process_command(line)
         except socket.timeout:
             # Ничего не пришло – просто продолжаем цикл
             return
@@ -458,6 +462,12 @@ class RemoteControlThread(QtCore.QThread):
                 if "ose" in liter and len_q==6:
                     print("data_pose",data_pose)
                     self.servo_signal.emit(data_pose)
+                elif "speed" in liter and len_q==1:
+                    # скорость реакции в режиме servoj: "speed 0.3" - доля от максимальной (0..1)
+                    try:
+                        self.pulse_arm.set_servo_speed(float(data_pose))
+                    except ValueError:
+                        print("bad speed", data_pose)
                 
                 pass
                 #self.inp_mass+=data

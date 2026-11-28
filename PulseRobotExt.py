@@ -9,6 +9,7 @@ from API38.rc_api import *
 from enum import Enum
 import datetime
 from  api.robot_api_rc5v15.API.rc_api import *
+from servo_smoother import JointSmoother
 
 def posit_to_list(posit:Position):
     p3d = position_to_p3d(posit)
@@ -84,6 +85,9 @@ class PulseRobotExt(object):
 
     def __init__(self,controller_v3:RobotType = RobotType.pulse_v3) -> None:
         self.controller_v3 = controller_v3
+        # плавное ведение уставки в режиме servoj: скорость и ускорение суставов при servo_speed = 1
+        self.servo_smoother = JointSmoother(v_max=60.0, a_max=120.0)   # град/с, град/с^2
+        self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
         if self.controller_v3 is RobotType.pulse_v3:   
             print("connect v3")    
             self.robot_v3 = RobotAPI(host_v3)
@@ -557,8 +561,15 @@ class PulseRobotExt(object):
     last_rtd_ts = None
     servo_running = False
 
+    def set_servo_speed(self, speed: float):
+        """скорость реакции в режиме servoj, доля от v_max (0.01..1); действует сразу, в том числе во время движения"""
+        self.servo_speed = min(max(float(speed), 0.01), 1.0)
+        print("servo speed", self.servo_speed)
+
     def start_servo_control(self):
         if self.controller_v3 is RobotType.pulse_v36b:
+            # уставка начинает движение из текущего положения робота
+            self.servo_smoother.reset(self.get_pose().angles)
             self.robot_v36b.motion.realtime.set_servoj_params(gain=800.0, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
             self.servo_running = True
@@ -589,7 +600,10 @@ class PulseRobotExt(object):
             self.real_time_count+=1
             if status.available_slots>10: print(status,self.real_time_count)
             if status.available_slots>8:
-                self.robot_v36b.motion.realtime.servoj(target_pos,time=CYCLE_TIME_S,units='deg')
+                # не сама цель, а следующий шаг к ней с ограниченной скоростью и ускорением
+                q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
+                if q is not None:
+                    self.robot_v36b.motion.realtime.servoj(q,time=CYCLE_TIME_S,units='deg')
                 #self.robot_v36b.motion.realtime.servoj(target_pos,time=CYCLE_TIME_S,units='deg')
                 #self.robot_v36b.motion.realtime.servoj(target_pos,time=CYCLE_TIME_S,units='deg')
             
