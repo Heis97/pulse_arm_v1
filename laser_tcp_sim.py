@@ -13,8 +13,24 @@ def seg_line_dist(a, b, p, u):
     v = q - p
     return np.linalg.norm(v - u * (v @ u))
 
+def line_hits_cylinder(c, up, L, rs, p, u):
+    # прямая p+s*u пересекает сплошной цилиндр: ось c + a*up, a в [0, L], радиус rs
+    w = p - c
+    uu = u - up * (u @ up); ww = w - up * (w @ up)
+    A = uu @ uu; B = 2 * uu @ ww; Cq = ww @ ww - rs * rs
+    if A < 1e-12:
+        if Cq > 0: return False
+        return True   # луч параллелен оси и внутри - считаем перекрытым
+    D = B * B - 4 * A * Cq
+    if D < 0: return False
+    s1 = (-B - math.sqrt(D)) / (2 * A); s2 = (-B + math.sqrt(D)) / (2 * A)
+    a1 = (w + u * s1) @ up; a2 = (w + u * s2) @ up
+    lo, hi = min(a1, a2), max(a1, a2)
+    return hi >= 0 and lo <= L
+
 class SimRobot:
-    def __init__(s, M0, t_true, C_true, r, rs, latency=0.005, noise=0.003, beam2_dz=0.05, seed=0):
+    def __init__(s, M0, t_true, C_true, r, rs, latency=0.005, noise=0.003, beam2_dz=0.3, seed=0, tip='sphere', axis=(0,0,1)):
+        s.tip = tip; s.axis = np.array(axis, float) / np.linalg.norm(axis)
         s.M = M0.copy(); s.t = 0.0; s.q = []; s.speed = 1
         s.t_true = np.array(t_true, float); s.C = np.array(C_true, float); s.r = r; s.rs = rs
         s.lat = latency; s.noise = noise; s.hist = [(0.0, s.M.copy())]
@@ -54,23 +70,25 @@ class SimRobot:
     def get_input(s, i):
         M = s._M_at(s.t - s.lat)
         c = M[:3, 3] + M[:3, :3] @ s.t_true
-        up = -M[:3, 2]                      # от кончика к фланцу
+        up = -(M[:3, :3] @ s.axis)          # от кончика к фланцу
         p, u = s.beams[i]
+        if s.tip == 'flat':
+            return line_hits_cylinder(c, up, 80.0, s.rs, p, u)
         v = c - p
         if np.linalg.norm(v - u * (v @ u)) < s.r: return True
         a = c + up * math.sqrt(max(s.r**2 - s.rs**2, 0)); b = c + up * 80
         return seg_line_dist(a, b, p, u) < s.rs
 
-def run(beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
+def run(tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
     R0 = axis_angle([1, 0, 0], math.pi) @ axis_angle([0,0,1], 0.3)   # инструмент вниз, примерно
     R0 = axis_angle([0.3, 1, 0], math.radians(3)) @ R0                # не совсем вертикально
     p0 = np.array(C_guess) + np.array([0, 0, 40]) - R0 @ np.array(t_guess)
-    sim = SimRobot(make_M(R0, p0), t_true, C_true, r, rs, seed=seed)
+    sim = SimRobot(make_M(R0, p0), t_true, C_true, r, rs, seed=seed, tip=tip, axis=axis)
     a = math.radians(beam_rot_deg); b1 = np.array([math.cos(a), math.sin(a), 0]); b2 = np.array([-math.sin(a), math.cos(a), 0])
-    sim.beams = [(sim.C, b1), (sim.C + np.array([0, 0, 0.05]), b2)]
+    sim.beams = [(sim.C, b1), (sim.C + np.array([0, 0, 0.3]), b2)]
     cal = LaserTcpCalibrator(sim, log=(lambda *a: None) if quiet else print)
     cal.beam1_dir = tuple(b1); cal.beam2_dir = tuple(b2)
-    cal.ball_radius = r
+    cal.ball_radius = r; cal.tip = tip; cal.tool_radius = rs; cal.tool_axis = axis
     res = cal.calibrate(t_guess, C_guess)
     err = np.array(res['tcp_mm']) - np.array(t_true)
     print(f"r={r} seed={seed}: TCP {np.round(res['tcp_mm'],3)}  ошибка {np.round(err,3)} |{np.linalg.norm(err):.3f}| мм, СКО {res['rms_mm']:.4f}, центр {np.round(res['center_mm'],3)}, время {sim.t/60:.1f} мин")

@@ -1419,7 +1419,11 @@ class PulseApp(QtWidgets.QWidget):
 
         self.but_laser_tcp = QPushButton('TCP лазером', self)
         self.but_laser_tcp.setGeometry(QtCore.QRect(700, 720, 140, 30))
-        self.but_laser_tcp.clicked.connect(self.laser_tcp_start)
+        self.but_laser_tcp.clicked.connect(lambda: self.laser_tcp_start(False))
+
+        self.but_laser_tcp_check = QPushButton('Проверка позы TCP лаз.', self)
+        self.but_laser_tcp_check.setGeometry(QtCore.QRect(850, 720, 150, 30))
+        self.but_laser_tcp_check.clicked.connect(lambda: self.laser_tcp_start(dry_run=True))
 
 
         #---------------------------------------------------------------------------
@@ -1447,9 +1451,12 @@ class PulseApp(QtWidgets.QWidget):
     LASER_TCP_CONFIG = "laser_tcp_config.json"
     LASER_TCP_RESULT = "laser_tcp_result.json"
     LASER_TCP_DEFAULT = {
-        "tcp_guess_mm": [0.0, 0.0, 150.0],      # предполагаемый TCP во фланце (центр сферы кончика), мм
+        "tcp_guess_mm": [0.0, 0.0, 150.0],      # предполагаемый TCP во фланце, мм (фреза - центр торца на оси)
         "center_mm": [400.0, 0.0, 100.0],       # примерная точка пересечения лучей в базе робота, мм
-        "ball_radius": 1.0,                     # радиус сферы на кончике, мм (0 - острый кончик)
+        "tool_axis": [0.0, 0.0, 1.0],           # предполагаемая ось инструмента во фланце (от фланца к кончику)
+        "tip": "flat",                          # "flat" - цилиндр с плоским торцом (фреза), "sphere" - шарик
+        "tool_radius": 1.5,                     # "flat": радиус фрезы, мм
+        "ball_radius": 1.0,                     # "sphere": радиус шарика, мм
         "tilt_deg": 45.0,
         "input_beam1": 0, "input_beam2": 1,     # входы лучей
         "blocked_level": True,                  # значение входа, когда луч перекрыт
@@ -1458,10 +1465,15 @@ class PulseApp(QtWidgets.QWidget):
         "clear": 5.0, "reorient_lift": 30.0, "side_off": 8.0,
         "cross_depth": 0.5, "coarse_depth": 4.0, "coarse_span": 10.0, "search_range": 10.0, "backoff": 1.0,
         "v_move": 20.0, "v_fast": 3.0, "v_slow": 0.3,
-        "passes": 2
+        "passes": 2,
+        "precheck": True,                       # до движения проверить все позы (досягаемость, самопересечения)
+        "reach_tool_body_radius": 35.0,         # радиус корпуса шпинделя, мм
+        "reach_tool_thin_len": 40.0,            # длина фрезы от кончика до корпуса, мм
+        "reach_margin_mm": 20.0,                # запас между звеньями и шпинделем, мм
+        "reach_floor_z_mm": None                # высота стола в базе робота, мм (None - не проверять)
     }
 
-    def laser_tcp_start(self):
+    def laser_tcp_start(self, dry_run=False):
         """
         Робот: инструмент примерно вниз, кончик над лазерной системой. Параметры - в laser_tcp_config.json
         (при первом нажатии создаётся с примерными значениями - поправьте их и нажмите ещё раз).
@@ -1499,6 +1511,10 @@ class PulseApp(QtWidgets.QWidget):
         def work():
             robot.laser_calib_running = True
             try:
+                if dry_run:
+                    r = cal.calibrate(tcp_guess, center, dry_run=True)
+                    print("TCP лазером: проверка пройдена, наклоны " + str(r["orientations"]) + " - можно запускать")
+                    return
                 res = cal.calibrate(tcp_guess, center)
                 with open(self.LASER_TCP_RESULT, "w", encoding="utf-8") as f:
                     json.dump(res, f, ensure_ascii=False, indent=2)

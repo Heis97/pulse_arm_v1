@@ -5,12 +5,21 @@
 Луч 1 идёт вдоль направления u1, луч 2 - вдоль u2 (по умолчанию оси X и Y базы робота).
 Входы робота: input_beam1, input_beam2; blocked_level - значение входа, когда луч перекрыт.
 
-Кончик инструмента считается сферой радиуса ball_radius (0 - острый кончик). TCP = центр этой сферы
-во фланце робота. Для каждой ориентации инструмента (сверху и с наклоном 45 град вокруг u1 и u2):
-  A. грубо по высоте: сверху вниз до перекрытия луча;
-  B. луч 1: касание с обеих сторон (движение вдоль u2) -> середина = положение центра поперёк луча 1;
+Форма кончика (tip):
+  "sphere" - шарик радиуса ball_radius, TCP = центр шарика;
+  "flat"   - цилиндр радиуса tool_radius с плоским торцом (фреза), TCP = центр торца на оси.
+Ось инструмента во фланце - tool_axis (по умолчанию ось Z фланца). Начальная ориентация - как стоит робот
+(ось инструмента выравнивается строго вниз, поворот вокруг оси сохраняется).
+Для каждой ориентации инструмента (сверху и с наклоном 45 град вокруг u1 и u2):
+  0. грубо в плане: инструмент ниже лучей, касание телом с двух сторон (только в первом проходе);
+  A. грубо по высоте: нижняя точка кончика над лучом, сверху вниз до перекрытия;
+  B. луч 1: касание с обеих сторон (движение вдоль u2) -> середина = ось инструмента на высоте луча;
   C. луч 2: то же вдоль u1;
-  D. точно по высоте: в центре сверху вниз до перекрытия.
+  D. точно по высоте. При наклоне высота меряется лучом, идущим вдоль направления наклона (край торца
+     лежит вдоль луча, и небольшой сдвиг в плане почти не меняет высоту касания); сверху - лучом 1 и
+     лучом 2: так измеряется разница высот лучей.
+Для фрезы луч при поиске краёв режет только боковую поверхность (выше всего торца на cross_depth), середина
+касаний - точка оси на высоте луча; до центра торца она пересчитывается по оси инструмента.
 Каждое касание - как в принтере: быстрый поиск, отход на backoff, медленный поиск. Позиция
 фиксируется в момент срабатывания входа (до остановки), поэтому торможение робота не влияет.
 
@@ -192,6 +201,16 @@ class PulseRc5Iface:
     def get_input(self, i):
         return bool(self.api.io.digital.get_input(i))
 
+    def get_joints_deg(self):
+        return list(self.api.motion.joint.get_actual_position("deg"))
+
+    def get_joint_limits_deg(self):
+        try:
+            lo, hi = self.api.configuration.get_joints_position_limits("deg")
+            return list(lo), list(hi)
+        except Exception:
+            return None
+
 
 # ======================================================================================
 #  калибровка
@@ -207,7 +226,10 @@ class LaserTcpCalibrator:
         self.beam1_dir = (1.0, 0.0, 0.0)   # направление луча 1 в базе робота
         self.beam2_dir = (0.0, 1.0, 0.0)   # направление луча 2 в базе робота
         # --- инструмент ---
-        self.ball_radius = 1.0             # радиус сферы на кончике, мм (0 - острый кончик)
+        self.tip = "sphere"                # форма кончика: "sphere" - шарик, "flat" - цилиндр с плоским торцом (фреза)
+        self.ball_radius = 1.0             # "sphere": радиус шарика, мм (0 - острый кончик); TCP - центр шарика
+        self.tool_radius = 1.5             # "flat": радиус цилиндра, мм; TCP - центр торца на оси
+        self.tool_axis = (0.0, 0.0, 1.0)   # ось инструмента во фланце (от фланца к кончику)
         self.tilt_deg = 45.0               # наклон для боковых ориентаций
         self.make_vertical = True          # начальную ориентацию выровнять осью Z фланца строго вниз
         # --- геометрия поиска, мм ---
@@ -227,6 +249,17 @@ class LaserTcpCalibrator:
         self.v_slow = 0.3
         self.poll_s = 0.002
         self.passes = 2                    # проходов (второй - с уточнённым TCP)
+        # --- предварительная проверка поз (rc5_reach) ---
+        self.precheck = True               # проверить все позы до начала движения
+        self.reach_extra_mm = 30.0         # запас объёма поиска во все стороны, мм
+        self.reach_extra_deg = 10.0        # запас угла наклона, град
+        self.reach_search_mm = 300.0       # где искать другое место для лазерной системы (по горизонтали), мм
+        self.reach_search_z_mm = 150.0     # то же по высоте, мм
+        self.reach_step_mm = 50.0
+        self.reach_margin_mm = 20.0        # запас между звеньями робота и инструментом, мм
+        self.reach_floor_z_mm = None       # стол в базе робота (Z, мм): звенья не ниже; None - не проверять
+        self.reach_tool_body_radius = 35.0 # радиус корпуса инструмента (шпинделя), мм
+        self.reach_tool_thin_len = 40.0    # длина тонкой части от кончика (фреза), не входит в корпус, мм
 
     # ---------------- вспомогательное ----------------
     def _blocked(self, inputs):
@@ -304,20 +337,70 @@ class LaserTcpCalibrator:
         return M_hit
 
     # ---------------- одна ориентация ----------------
+    def _tip_geometry(self, R):
+        """
+        Для ориентации R: d - ось инструмента в базе (от фланца к кончику), b - на сколько TCP выше нижней точки
+        кончика, cb - на сколько TCP ниже луча при поиске краёв, wr - радиус кончика, sym - сечение кончика
+        симметрично относительно TCP (сфера), cos_t - косинус наклона оси от вертикали.
+        """
+        n = self.n
+        d = R @ self.axis_f
+        cos_t = max(1e-6, -(d @ n))
+        sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+        low_h = np.zeros(3)      # сдвиг нижней точки кончика от TCP в плане
+        if self.tip == "flat":
+            # цилиндр с плоским торцом, TCP - центр торца; нижняя точка - край торца, ниже центра на rs*sin;
+            # луч ставится выше всего торца (2*rs*sin + cross_depth над нижней точкой) - режет только боковую
+            # поверхность, сечение - эллипс с центром на оси
+            wr = self.tool_radius
+            b = wr * sin_t
+            cb = b + self.cross_depth
+            sym = False
+            if sin_t > 1e-6:
+                w = -n + d * (d @ n)
+                w /= np.linalg.norm(w)
+                low = wr * w
+                low_h = low - n * (low @ n)
+        else:
+            wr = self.ball_radius
+            b = wr
+            cb = self.cross_depth - wr
+            sym = wr > 0
+        return d, b, cb, wr, sym, cos_t, sin_t, low_h
+
+    def _expected_half(self, d, move_u, wr, cos_t, sin_t):
+        """ожидаемая полуширина сечения кончика лучом вдоль move_u (цилиндр: эллипс wr и wr/cos)"""
+        if self.tip != "flat" or sin_t < 1e-6:
+            return wr
+        n = self.n
+        e_par = d - n * (d @ n)
+        e_par /= np.linalg.norm(e_par)
+        a_par = move_u @ e_par
+        return math.sqrt((wr / cos_t) ** 2 * a_par ** 2 + wr ** 2 * (1 - a_par ** 2))
+
+    # ---------------- одна ориентация ----------------
     def _measure_orientation(self, R, t_hat, C_hat, label, coarse=False):
         u1, u2, n = self.u1, self.u2, self.n
         C_hat = np.asarray(C_hat, float).copy()
-        r = self.ball_radius
-        inputs_all = (self.input_beam1, self.input_beam2)
+        d, b, cb, wr, sym, cos_t, sin_t, low_h = self._tip_geometry(R)
+        # луч для касаний по высоте: при наклоне - тот, что идёт вдоль направления наклона (край торца лежит
+        # вдоль луча, высота касания почти не зависит от небольшого сдвига в плане); сверху - луч 1
+        zb = 1
+        if self.tip == "flat" and sin_t > 0.05:
+            e_par = d - n * (d @ n)
+            zb = 1 if abs(u1 @ e_par) >= abs(u2 @ e_par) else 2
+        z_inp = self.input_beam1 if zb == 1 else self.input_beam2
+        z_along = u1 if zb == 1 else u2                       # вдоль луча (отступ от точки пересечения)
+        z_dh = 0.0 if zb == 1 else self.beam_dh               # высота этого луча над лучом 1
 
         def flange_for(center):
-            """фланец, при котором оценка центра кончика находится в точке center"""
+            """фланец, при котором оценка TCP находится в точке center"""
             return make_M(R, center - R @ t_hat)
 
         def safe(center_xy_from):
             """та же точка в плане, но на высоте переездов"""
             c = np.asarray(center_xy_from, float).copy()
-            c += n * ((n @ C_hat) + r + self.clear - (n @ c))
+            c += n * ((n @ C_hat) + b + self.clear - (n @ c))
             return c
 
         def goto(center):
@@ -327,10 +410,10 @@ class LaserTcpCalibrator:
             path = [flange_for(safe(cur_center)), flange_for(safe(center)), flange_for(center)]
             self._move(path)
 
-        # 0. грубо в плане: оценка кончика ниже лучей на coarse_depth, луч перекрывает тело инструмента
+        # 0. грубо в плане: нижняя точка кончика ниже лучей на coarse_depth, луч перекрывает тело инструмента
         #    при любой ошибке по высоте меньше coarse_depth; только быстрый поиск
         if coarse:
-            low = n * (r - self.coarse_depth)
+            low = n * (b - self.coarse_depth)
             dist = 2 * self.coarse_span + self.search_range
             for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
                 pts = []
@@ -339,22 +422,22 @@ class LaserTcpCalibrator:
                     goto(c0)
                     pts.append(self._touch(flange_for(c0), -sgn * move_u, dist, (inp,), slow=False))
                 m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
-                # луч задел тело инструмента на (coarse_depth - r) выше центра кончика; при наклоне ось там
-                # смещена в плане от кончика - убираем это смещение по оси инструмента
-                up = -R[:, 2]
-                shift = (move_u @ up) / max(1e-6, n @ up) * (self.coarse_depth - r)
+                # луч задел тело инструмента на (coarse_depth - b) выше TCP; при наклоне ось там
+                # смещена в плане от TCP - убираем это смещение по оси инструмента
+                up = -d
+                shift = (move_u @ up) / max(1e-6, n @ up) * (self.coarse_depth - b)
                 C_hat += move_u * (move_u @ (m + R @ t_hat) + shift - move_u @ C_hat)
             self.log("  %s: грубо в плане - центр системы по оценке %s мм" % (label, np.round(C_hat, 2)))
 
-        # A. грубо по высоте
-        above = C_hat + n * (r + self.clear)
+        # A. грубо по высоте: нижняя точка кончика над выбранным лучом, в стороне от другого луча
+        above = C_hat + z_along * self.side_off - low_h + n * (b + self.clear + z_dh)
         goto(above)
-        M = self._touch(flange_for(above), -n, self.clear + self.search_range, inputs_all)
-        dz = n @ (M[:3, 3] + R @ t_hat) - r - n @ C_hat      # на сколько оценка центра выше настоящего
-        cross_h = n * (r - self.cross_depth + dz)              # высота оценки центра при поиске краёв (от C)
+        M = self._touch(flange_for(above), -n, self.clear + self.search_range, (z_inp,))
+        dz = n @ (M[:3, 3] + R @ t_hat) - b - (n @ C_hat + z_dh)   # на сколько оценка TCP выше настоящего
+        cross_h = n * (dz - cb)                                # высота оценки TCP при поиске краёв (от C)
 
         # B. луч 1 (вдоль u1): касания с двух сторон движением вдоль u2
-        span = r + self.clear
+        span = wr / cos_t + self.clear
         dist = 2 * span + self.search_range
         pts = []
         for sgn in (+1, -1):
@@ -363,49 +446,61 @@ class LaserTcpCalibrator:
             pts.append(self._touch(flange_for(c0), -sgn * u2, dist, (self.input_beam1,)))
         m1 = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
         half1 = (u2 @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
-        d2 = u2 @ (m1 + R @ t_hat) - u2 @ C_hat                # поправка оценки центра поперёк луча 1
+        d2 = u2 @ (m1 + R @ t_hat) - u2 @ C_hat                # поправка оценки TCP поперёк луча 1
 
         # C. луч 2 (вдоль u2): касания с двух сторон движением вдоль u1
         pts = []
         for sgn in (+1, -1):
-            c0 = C_hat + u2 * self.side_off + u1 * (sgn * span) + cross_h
+            c0 = C_hat + u2 * self.side_off + u1 * (sgn * span) + cross_h + n * self.beam_dh
             goto(c0)
             pts.append(self._touch(flange_for(c0), -sgn * u1, dist, (self.input_beam2,)))
         m2 = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
         half2 = (u1 @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
         d1 = u1 @ (m2 + R @ t_hat) - u1 @ C_hat
 
-        # D. точно по высоте над центром
-        above = C_hat + u1 * d1 + u2 * d2 + n * (r + self.clear + dz)
-        goto(above)
-        Mz = self._touch(flange_for(above), -n, self.clear + self.search_range, inputs_all)
-        pz = Mz[:3, 3]
-        goto(safe(above))
-
-        # поправка для острого кончика: середина касаний - точка оси на высоте cross_depth, а не сам кончик
+        # несимметричный кончик (торец, острие): середина касаний - точка оси на высоте луча, а не сам TCP
         corr1 = corr2 = 0.0
-        if r <= 0:
-            d = R[:, 2]                                         # ось инструмента (от фланца к кончику)
-            k = self.cross_depth / max(1e-6, -(d @ n))
+        if not sym:
+            k = cb / cos_t
             corr2 = (u2 @ d) * k
             corr1 = (u1 @ d) * k
+
+        # D. точно по высоте выбранным лучом: нижняя точка кончика точно над лучом, в стороне от другого луча
+        tcp_c = C_hat + u1 * (d1 - corr1) + u2 * (d2 - corr2)      # оценка TCP точно над пересечением лучей
+        above = tcp_c + z_along * self.side_off - low_h + n * (b + self.clear + dz + z_dh)
+        goto(above)
+        Mz = self._touch(flange_for(above), -n, self.clear + self.search_range, (z_inp,))
+        pz = Mz[:3, 3]
+        goto(safe(above))
+        if zb == 1 and sin_t <= 0.05:
+            # сверху торец параллелен лучам - здесь же меряем высоту луча 2 над лучом 1
+            other = u2 if z_along is u1 else u1
+            above2 = tcp_c + other * self.side_off - low_h + n * (b + self.clear + dz + self.beam_dh)
+            goto(above2)
+            Mz2 = self._touch(flange_for(above2), -n, self.clear + self.search_range + abs(self.beam_dh) + 2,
+                              (self.input_beam2,))
+            self.beam_dh = float(n @ (Mz2[:3, 3] - pz))
+            goto(safe(above2))
 
         rows = np.zeros((3, 6))
         rhs = np.zeros(3)
         rows[0, :3] = u2 @ R; rows[0, 3:] = -u2; rhs[0] = -(u2 @ m1) + corr2
         rows[1, :3] = u1 @ R; rows[1, 3:] = -u1; rhs[1] = -(u1 @ m2) + corr1
-        rows[2, :3] = n @ R;  rows[2, 3:] = -n;  rhs[2] = r - n @ pz
+        rows[2, :3] = n @ R;  rows[2, 3:] = -n;  rhs[2] = b + z_dh - n @ pz   # высота C - по лучу 1
+        e1 = self._expected_half(d, u2, wr, cos_t, sin_t)
+        e2 = self._expected_half(d, u1, wr, cos_t, sin_t)
         self.log("  %s: поперёк луча 1 %.3f мм, луча 2 %.3f мм, по высоте %.3f мм; полуширина сечения %.3f / %.3f мм"
-                 % (label, d2, d1, dz, half1, half2))
-        if r > 0 and max(half1, half2) > r + 0.2:
-            self.log("  ВНИМАНИЕ: сечение шире сферы (%.2f > %.2f мм) - луч задел не только сферу. "
-                     "Уменьшите cross_depth или проверьте ball_radius" % (max(half1, half2), r))
+                 " (ожидалось %.3f / %.3f); луч 2 выше луча 1 на %.3f мм"
+                 % (label, d2, d1, dz, half1, half2, e1, e2, self.beam_dh))
+        if wr > 0 and (abs(half1 - e1) > 0.3 or abs(half2 - e2) > 0.3):
+            self.log("  ВНИМАНИЕ: ширина сечения не совпадает с радиусом кончика - луч задел не ту часть "
+                     "инструмента или неверно задан радиус (ball_radius / tool_radius)")
         return rows, rhs
 
     def _reorient(self, R_from, R_to, t_hat, C_hat):
         """смена ориентации над системой: подъём, поворот шагами вокруг оценки кончика"""
         n = self.n
-        center = C_hat + n * (self.ball_radius + self.reorient_lift)
+        center = C_hat + n * (max(self.ball_radius, self.tool_radius) + self.reorient_lift)
         cur = self.robot.get_flange()
         cur_center = cur[:3, 3] + R_from @ t_hat
         lift = cur_center + n * ((n @ center) - (n @ cur_center))
@@ -418,8 +513,165 @@ class LaserTcpCalibrator:
             path.append(make_M(Rk, center - Rk @ t_hat))
         self._move(path)
 
+    def _rotations(self, R0, orientations, extra_deg=0.0):
+        Rs = []
+        for axis, deg in orientations:
+            if axis is None:
+                Rs.append((R0, "сверху"))
+            else:
+                a = self.u1 if axis == "u1" else self.u2
+                g = deg + math.copysign(extra_deg, deg)
+                Rs.append((axis_angle(a, math.radians(g)) @ R0, "наклон %g вокруг %s" % (deg, "луча 1" if axis == "u1" else "луча 2")))
+        return Rs
+
+    def plan_poses(self, t_hat, C_hat, R0, orientations, M_start=None):
+        """
+        Все положения фланца, через которые пройдёт калибровка (с запасом), в порядке выполнения:
+        подъезд, смена ориентации шагами, углы объёма поиска на нижней и верхней высоте; для наклонов -
+        ещё и наклон больше рабочего на reach_extra_deg. Список (M 4x4, подпись).
+        """
+        n, u1, u2 = self.n, self.u1, self.u2
+        t_hat = np.asarray(t_hat, float); C_hat = np.asarray(C_hat, float)
+        wr = self.tool_radius if self.tip == "flat" else self.ball_radius
+        ext = max(self.coarse_span, wr / math.cos(math.radians(self.tilt_deg)) + self.clear, self.side_off) \
+            + self.search_range + self.reach_extra_mm
+        z_lo = -(self.coarse_depth + self.search_range + self.reach_extra_mm)
+        z_hi = wr + self.reorient_lift + self.reach_extra_mm
+        top = C_hat + n * (wr + self.reorient_lift)
+        poses = []
+
+        def add(R, c, label):
+            poses.append((make_M(R, c - R @ t_hat), label))
+
+        R_prev = R0
+        if M_start is not None:
+            # подъезд от текущего положения по прямой
+            R_prev = M_start[:3, :3]
+            c_start = M_start[:3, 3] + R_prev @ t_hat
+            for k in range(1, 11):
+                add(R_prev, c_start + (top - c_start) * k / 10, "подъезд к системе")
+        nominal = self._rotations(R0, orientations)
+        extra = self._rotations(R0, orientations, self.reach_extra_deg)
+        for (R, label), (Rx, _) in zip(nominal, extra):
+            w = rot_log(R @ R_prev.T)
+            ang = np.linalg.norm(w)
+            steps = max(1, int(math.ceil(math.degrees(ang) / 10.0)))
+            for k in range(1, steps + 1):
+                Rk = (axis_angle(w, ang * k / steps) if ang > 1e-9 else np.eye(3)) @ R_prev
+                add(Rk, top, "смена ориентации на '%s'" % label)
+            for h, hname in ((z_lo, "внизу"), (z_hi, "вверху")):
+                for a, b in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    add(R, C_hat + u1 * (a * ext) + u2 * (b * ext) + n * h, "%s, угол объёма поиска %s" % (label, hname))
+                    add(R, top, "%s, над системой" % label)
+            if not np.allclose(Rx, R):
+                add(Rx, C_hat + n * z_lo, "%s + %g град запаса, внизу" % (label, self.reach_extra_deg))
+                add(Rx, top, "%s + %g град запаса, вверху" % (label, self.reach_extra_deg))
+                add(R, top, "%s, над системой" % label)
+            R_prev = R
+        return poses
+
+    def check_reach(self, t_hat, C_hat, R0, orientations):
+        """
+        Проверка всех поз калибровки до начала движения (rc5_reach): достижимость, пределы суставов,
+        особые положения, самопересечения. Перебирает знаки наклонов; если ни один вариант не проходит -
+        ищет ближайшее место для лазерной системы и останавливает калибровку с сообщением.
+        Возвращает ориентации, с которыми всё проходит.
+        """
+        from rc5_reach import Rc5Model, ReachChecker
+        if not hasattr(self.robot, "get_joints_deg"):
+            self.log("проверка поз пропущена: робот не даёт углы суставов")
+            return orientations
+        model = Rc5Model()
+        q_now = np.radians(self.robot.get_joints_deg())
+        M_now = self.robot.get_flange()
+        dp, da = model.align(q_now, M_now)
+        if dp > 20 or da > 3:
+            self.log("  ВНИМАНИЕ: модель робота расходится с контроллером на %.1f мм / %.1f град - проверка грубая" % (dp, da))
+        lim = self.robot.get_joint_limits_deg() if hasattr(self.robot, "get_joint_limits_deg") else None
+        if lim:
+            model.q_min, model.q_max = np.radians(lim[0]), np.radians(lim[1])
+        chk = ReachChecker(model, self.log)
+        chk.tool_tip_in_flange = np.asarray(t_hat, float)
+        for k in ("margin_mm", "joint_margin_deg", "sing_margin_deg", "min_sigma", "floor_z_mm"):
+            if hasattr(self, "reach_" + k):
+                setattr(chk, k, getattr(self, "reach_" + k))
+        chk.link_radii[8] = self.reach_tool_body_radius
+        chk.tool_len_from_tip = self.reach_tool_thin_len
+
+        # варианты знаков наклонов: сначала заданный
+        variants = [list(orientations)]
+        for s1 in (1, -1):
+            for s2 in (1, -1):
+                v = [(a, (d * (s1 if a == "u1" else s2) if a else d)) for a, d in orientations]
+                if v not in variants:
+                    variants.append(v)
+
+        def feasible(C, start, stop_first):
+            first = None
+            for v in variants:
+                poses = self.plan_poses(t_hat, C, R0, v, M_now if start else None)
+                ok, probs, _ = chk.check_path(poses, q_now, stop_at_first=stop_first)
+                if ok:
+                    return v, []
+                if first is None:
+                    first = probs
+            return None, first
+
+        self.log("проверка поз калибровки (без движения)...")
+        v, probs = feasible(C_hat, True, False)
+        if v is not None:
+            if v != list(orientations):
+                self.log("  наклоны изменены на %s - с заданными робот не проходит" % v)
+            self.log("  все позы достижимы с запасом")
+            return v
+
+        msg = ["калибровка не начата: робот не может выполнить все позы с запасом."]
+        uniq = []
+        for p in probs:
+            if p not in uniq:
+                uniq.append(p)
+        msg += ["  - " + p for p in uniq[:8]]
+        if len(uniq) > 8:
+            msg.append("  ... ещё %d" % (len(uniq) - 8))
+
+        # где поставить систему: ближайшая точка сетки, где всё проходит
+        n = self.n
+        hstep = self.reach_step_mm
+        cands = []
+        rng = int(self.reach_search_mm // hstep)
+        zr = int(self.reach_search_z_mm // hstep)
+        for i in range(-rng, rng + 1):
+            for j in range(-rng, rng + 1):
+                for k in range(-zr, zr + 1):
+                    off = self.u1 * (i * hstep) + self.u2 * (j * hstep) + n * (k * hstep)
+                    if i == j == k == 0:
+                        continue
+                    cands.append((np.linalg.norm(off), off))
+        cands.sort(key=lambda c: c[0])
+        self.log("  ищу место для лазерной системы (%d вариантов)..." % len(cands))
+        found = None
+        for dist, off in cands:
+            C2 = np.asarray(C_hat, float) + off
+            v2, _ = feasible(C2, False, True)
+            if v2 is not None:
+                found = (C2, off, v2)
+                break
+        if found:
+            C2, off, v2 = found
+            msg.append("Переместите систему калибровки на %+.0f мм по X, %+.0f мм по Y, %+.0f мм по Z базы робота"
+                       % (off[0], off[1], off[2]))
+            msg.append("  (центр лучей примерно в %s мм), поставьте робот инструментом вниз над ней и запустите снова."
+                       % np.round(C2).tolist())
+            if v2 != list(orientations):
+                msg.append("  Там подойдут наклоны %s." % v2)
+        else:
+            msg.append("В пределах %.0f мм по горизонтали и %.0f мм по высоте подходящего места не найдено: "
+                       "уменьшите tilt_deg или поверните инструмент вокруг оси на старте."
+                       % (self.reach_search_mm, self.reach_search_z_mm))
+        raise LaserTcpError("\n".join(msg))
+
     # ---------------- основная функция ----------------
-    def calibrate(self, tcp_guess_mm, center_mm, orientations=None):
+    def calibrate(self, tcp_guess_mm, center_mm, orientations=None, dry_run=False):
         """
         tcp_guess_mm - предполагаемый TCP во фланце (x, y, z), мм, например из CAD;
         center_mm    - точка пересечения лучей в базе робота (x, y, z), мм (примерно).
@@ -427,6 +679,8 @@ class LaserTcpCalibrator:
                        сверху, наклон tilt_deg вокруг луча 1, наклон вокруг луча 2.
         Начальная ориентация - текущая ориентация фланца (инструмент примерно вниз).
         Возвращает dict: tcp_mm, center_mm, rms_mm, residuals_mm, ...
+        dry_run=True - только проверка поз (без движения): {"ok": True, "orientations": ...} или LaserTcpError
+        с сообщением, куда переставить систему.
         """
         u1 = np.asarray(self.beam1_dir, float); u1 /= np.linalg.norm(u1)
         u2 = np.asarray(self.beam2_dir, float); u2 -= u1 * (u1 @ u2); u2 /= np.linalg.norm(u2)
@@ -434,9 +688,13 @@ class LaserTcpCalibrator:
         if n[2] < 0:
             n = -n                                               # n - вверх
         self.u1, self.u2, self.n = u1, u2, n
+        self.axis_f = np.asarray(self.tool_axis, float) / np.linalg.norm(self.tool_axis)
+        if self.tip not in ("sphere", "flat"):
+            raise LaserTcpError("tip должен быть 'sphere' или 'flat'")
         if orientations is None:
             orientations = [(None, 0.0), ("u1", self.tilt_deg), ("u2", self.tilt_deg)]
 
+        self.beam_dh = 0.0                                      # высота луча 2 над лучом 1 (измеряется)
         t_hat = np.asarray(tcp_guess_mm, float).copy()
         C_hat = np.asarray(center_mm, float).copy()
 
@@ -451,19 +709,17 @@ class LaserTcpCalibrator:
 
             R0 = self.robot.get_flange()[:3, :3]
             if self.make_vertical:
-                z = R0[:, 2]                                     # ось инструмента - к -n
+                z = R0 @ self.axis_f                             # ось инструмента - к -n
                 ax = np.cross(z, -n)
                 s = np.linalg.norm(ax)
                 ang = math.atan2(s, z @ (-n))
                 if s > 1e-9:
                     R0 = axis_angle(ax, ang) @ R0
-            Rs = []
-            for axis, deg in orientations:
-                if axis is None:
-                    Rs.append((R0, "сверху"))
-                else:
-                    a = u1 if axis == "u1" else u2
-                    Rs.append((axis_angle(a, math.radians(deg)) @ R0, "наклон %g вокруг %s" % (deg, axis)))
+            if self.precheck or dry_run:
+                orientations = self.check_reach(t_hat, C_hat, R0, orientations)
+            if dry_run:
+                return {"ok": True, "orientations": orientations}
+            Rs = self._rotations(R0, orientations)
 
             result = None
             for pas in range(self.passes):
