@@ -46,7 +46,7 @@
   "v_move": 20.0,
   "v_fast": 5.0,
   "v_slow": 1.0,
-  "passes": 2,
+  "passes": 1,
   "preview_height": 30.0,
   "precheck": true,
   "reach_tool_body_radius": 25.0,
@@ -57,5 +57,13 @@
   "reach_lift_mm": 100.0,
   "joint_speed_deg_s": 15.0,
   "reach_system_radius_mm": 70.0,
-  "reach_system_top_mm": 20.0
+  "reach_system_top_mm": 20.0,
+  "profile_heights": [
+    0.05,
+    0.25,
+    0.75,
+    1.5,
+    3.0
+  ],
+  "stop_after_axis": false
 }

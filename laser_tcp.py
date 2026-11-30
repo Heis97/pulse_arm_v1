@@ -255,6 +255,7 @@ class LaserTcpCalibrator:
         self.axis_heights = (15.0, 40.0)   # высоты касаний над кончиком (должны быть меньше вылета), мм
         self.axis_height_tol = 10.0        # на сколько может ошибаться высота центра лучей до измерения оси, мм
                                            # (центр задан на глаз): грубый поиск глубже, переезды выше
+        self.stop_after_axis = False       # отладка: остановиться после измерения оси (ось, центр лучей, высота)
         self.coarse_tilted = True          # грубый поиск и при наклонах (False - только сверху: в узком окне
                                            # наклонённый инструмент может задеть стенки)
         self.tool_axis = (0.0, 0.0, 1.0)   # ось инструмента во фланце (от фланца к кончику)
@@ -1320,6 +1321,13 @@ class LaserTcpCalibrator:
                 R0 = R0_new
                 C_hat = C_new
                 Rs = self._rotations(R0, orientations)
+                if self.stop_after_axis:
+                    cur = self.robot.get_flange()
+                    up = cur.copy(); up[:3, 3] += self.n * self.reorient_lift
+                    self._move(up)
+                    self.log("остановка после измерения оси (stop_after_axis): ось %s, центр лучей %s мм"
+                             % (np.round(axis_new, 5).tolist(), np.round(C_hat, 3).tolist()))
+                    return {"stage": "axis", "tool_axis": axis_new.tolist(), "center_mm": C_hat.tolist()}
 
             result = None
             for pas in range(self.passes):

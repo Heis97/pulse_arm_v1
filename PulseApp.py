@@ -1565,6 +1565,11 @@ class PulseApp(QtWidgets.QWidget):
                 res = cal.calibrate(tcp_guess, center)
                 with open(self.LASER_TCP_RESULT, "w", encoding="utf-8") as f:
                     json.dump(res, f, ensure_ascii=False, indent=2)
+                if res.get("stage") == "axis":
+                    print("TCP лазером: измерена только ось (stop_after_axis): ось во фланце %s, центр лучей %s мм; "
+                          "инструмент не изменён" % ([round(v, 5) for v in res["tool_axis"]],
+                                                     [round(v, 3) for v in res["center_mm"]]))
+                    return
                 t = res["tcp_mm"]
                 print("TCP лазером: TCP = %.3f %.3f %.3f мм, центр системы = %s мм, СКО %.4f мм"
                       % (t[0], t[1], t[2], [round(v, 3) for v in res["center_mm"]], res["rms_mm"]))
