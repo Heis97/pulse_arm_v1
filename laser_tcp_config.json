@@ -4,11 +4,7 @@
     -100.0,
     38.0
   ],
-  "center_mm": [
-    -450.0,
-    -150.0,
-    150.0
-  ],
+  "center_mm": null,
   "tool_axis": [
     0.7033,
     -0.7109,
@@ -56,5 +52,10 @@
   "reach_tool_body_radius": 25.0,
   "reach_tool_thin_len": 50.0,
   "reach_margin_mm": 20.0,
-  "reach_floor_z_mm": 0.0
+  "reach_floor_z_mm": 0.0,
+  "reach_change_config": true,
+  "reach_lift_mm": 100.0,
+  "joint_speed_deg_s": 15.0,
+  "reach_system_radius_mm": 70.0,
+  "reach_system_top_mm": 20.0
 }

@@ -199,6 +199,14 @@ class PulseRc5Iface:
             return False
         return self.api.motion.check_waypoint_completion(0)
 
+    def move_joint(self, q_deg, speed_deg_s=15.0, accel_deg_s2=30.0):
+        """движение по суставам в позу q_deg (градусы); движение начинается сразу"""
+        self.api.motion.mode.set("hold")
+        self.api.motion.joint.add_new_waypoint(angle_pose=[float(v) for v in q_deg],
+                                               speed=float(speed_deg_s), accel=float(accel_deg_s2), units="deg")
+        self.api.motion.mode.set("move")
+        self._t_move = time.perf_counter()
+
     def stop(self):
         self.api.motion.mode.set("hold")
 
@@ -278,6 +286,14 @@ class LaserTcpCalibrator:
         self.reach_floor_z_mm = None       # стол в базе робота (Z, мм): звенья не ниже; None - не проверять
         self.reach_tool_body_radius = 35.0 # радиус корпуса инструмента (шпинделя), мм
         self.reach_tool_thin_len = 40.0    # длина тонкой части от кончика (фреза), не входит в корпус, мм
+        self.reach_change_config = True    # если в текущей конфигурации (turn) не проходит - сменить её:
+                                           # подъём, поворот по суставам (путь проверяется на самопересечения), спуск
+        self.reach_lift_mm = 100.0         # подъём перед сменой конфигурации и высота поворота над системой, мм
+        self.joint_speed_deg_s = 15.0      # скорость движения по суставам при смене конфигурации, град/с
+        self.reach_system_radius_mm = 70.0 # лазерная система для проверки поворота по суставам: вертикальный
+        self.reach_system_top_mm = 20.0    # цилиндр радиусом radius вокруг центра лучей, верх на top выше лучей
+        self._transition = None
+        self.center_from_robot = False
 
     # ---------------- вспомогательное ----------------
     def _blocked(self, inputs):
@@ -909,11 +925,17 @@ class LaserTcpCalibrator:
     def check_reach(self, t_hat, C_hat, R0, orientations):
         """
         Проверка всех поз калибровки до начала движения (rc5_reach): достижимость, пределы суставов,
-        особые положения, самопересечения. Перебирает знаки наклонов; если ни один вариант не проходит -
-        ищет ближайшее место для лазерной системы и останавливает калибровку с сообщением.
-        Возвращает ориентации, с которыми всё проходит.
+        особые положения, самопересечения, стол. Позы калибровки проверяются одинаково для текущего места
+        и для кандидатов - от точки над системой, во всех конфигурациях робота (turn) и со всеми знаками
+        наклонов. Подъезд к системе проверяется отдельно:
+          - в текущей конфигурации - по прямой (как в _preview);
+          - со сменой конфигурации - подъём на reach_lift_mm, поворот по суставам (путь проверяется
+            на самопересечения и стол), спуск по прямой.
+        Если нигде не проходит - ищет ближайшее место для лазерной системы и останавливает калибровку.
+        Возвращает ориентации; план подъезда - в self._transition (None - по прямой).
         """
         from rc5_reach import Rc5Model, ReachChecker
+        self._transition = None
         if not hasattr(self.robot, "get_joints_deg"):
             self.log("проверка поз пропущена: робот не даёт углы суставов")
             return orientations
@@ -934,6 +956,10 @@ class LaserTcpCalibrator:
         chk.link_radii[8] = self.reach_tool_body_radius
         chk.tool_len_from_tip = self.reach_tool_thin_len
 
+        n = self.n
+        t_hat = np.asarray(t_hat, float)
+        wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+
         # варианты знаков наклонов: сначала заданный
         variants = [list(orientations)]
         for s1 in (1, -1):
@@ -942,36 +968,133 @@ class LaserTcpCalibrator:
                 if v not in variants:
                     variants.append(v)
 
-        def feasible(C, start, stop_first):
+        def head(C):
+            """точка поворота (высоко над системой) и точка предпросмотра, обе с ориентацией R0"""
+            P = np.asarray(C, float) + n * (wr + self.preview_height)
+            M_pre = make_M(R0, P - R0 @ t_hat)
+            M_hi = M_pre.copy()
+            M_hi[:3, 3] += n * self.reach_lift_mm
+            return M_hi, M_pre
+
+        def calib_ok(C, q_start, stop_first, from_hi=True):
+            """позы калибровки от точки над системой (M_hi -> M_pre -> ...) из конфигурации q_start"""
+            M_hi, M_pre = head(C)
             first = None
             for v in variants:
-                poses = self.plan_poses(t_hat, C, R0, v, M_now if start else None)
-                ok, probs, _ = chk.check_path(poses, q_now, stop_at_first=stop_first)
+                poses = ([(M_hi, "над системой (поворот)")] if from_hi else []) + [(M_pre, "над системой")] + \
+                    self.plan_poses(t_hat, C, R0, v, None)
+                ok, probs, _ = chk.check_path(poses, q_start, stop_at_first=stop_first)
                 if ok:
                     return v, []
                 if first is None:
                     first = probs
             return None, first
 
-        self.log("проверка поз калибровки (без движения)...")
-        v, probs = feasible(C_hat, True, False)
-        if v is not None:
-            if v != list(orientations):
-                self.log("  наклоны изменены на %s - с заданными робот не проходит" % v)
-            self.log("  все позы достижимы с запасом")
-            return v
+        from rc5_reach import LINK_NAMES
 
-        msg = ["калибровка не начата: робот не может выполнить все позы с запасом."]
+        def system_hit(q):
+            """при повороте по суставам робот и инструмент не заходят в цилиндр лазерной системы"""
+            segs = [(a, b, chk.link_radii[k], LINK_NAMES[k])
+                    for k, (a, b) in enumerate(model.capsules(q, t_hat, self.reach_tool_thin_len))]
+            Fl = model.flange(q)
+            segs.append((segs[-1][1], Fl[:3, 3] + Fl[:3, :3] @ t_hat, 2.0, "кончик инструмента"))
+            top = n @ C_hat + self.reach_system_top_mm
+            for a, b, rad, name in segs:
+                for f in np.linspace(0.0, 1.0, 11):
+                    pt = np.asarray(a) + (np.asarray(b) - np.asarray(a)) * f
+                    d = pt - C_hat
+                    hor = np.linalg.norm(d - n * (n @ d))
+                    if n @ pt - rad < top + self.reach_margin_mm and hor - rad < self.reach_system_radius_mm + self.reach_margin_mm:
+                        return "%s задевает лазерную систему" % name
+            return None
+
+        def cfg_name(q):
+            return "[" + ", ".join("%.0f" % v for v in np.degrees(q)) + "]"
+
+        self.log("проверка поз калибровки (без движения)...")
+        self.log("  центр лучей %s мм, кончик в начале на %.0f мм над ним"
+                 % (np.round(C_hat, 1).tolist(), wr + self.preview_height))
+        M_hi, M_pre = head(C_hat)
+        all_probs = []
+
+        # 1) текущая конфигурация, подъезд по прямой - как в _preview: поворот на месте, затем к точке
+        R_cur = M_now[:3, :3]
+        c_cur = M_now[:3, 3] + R_cur @ t_hat
+        w = rot_log(R0 @ R_cur.T)
+        ang = np.linalg.norm(w)
+        appr = []
+        steps = max(1, int(math.ceil(math.degrees(ang) / 5.0)))
+        for k in range(1, steps + 1):
+            Rk = (axis_angle(w, ang * k / steps) if ang > 1e-9 else np.eye(3)) @ R_cur
+            appr.append((make_M(Rk, c_cur - Rk @ t_hat), "поворот инструмента вниз на месте"))
+        appr.append((M_pre, "подъезд к системе по прямой"))
+        ok_a, probs_a, qs_a = chk.check_path(appr, q_now, stop_at_first=True)
+        if ok_a:
+            v, probs = calib_ok(C_hat, qs_a[-1], False, from_hi=False)
+            if v is not None:
+                if v != list(orientations):
+                    self.log("  наклоны изменены на %s - с заданными робот не проходит" % v)
+                self.log("  все позы достижимы с запасом в текущей конфигурации %s" % cfg_name(q_now))
+                return v
+            all_probs = ["(текущая конфигурация) " + p for p in probs]
+        else:
+            all_probs = ["(текущая конфигурация) " + p for p in probs_a]
+
+        # 2) другие конфигурации: подъём, поворот по суставам над системой, спуск
+        if self.reach_change_config:
+            M_up = M_now.copy()
+            M_up[:3, 3] += n * self.reach_lift_mm
+            ok_l, probs_l, qs_l = chk.check_path([(M_now, "текущее положение"),
+                                                  (M_up, "подъём на %.0f мм" % self.reach_lift_mm)],
+                                                 q_now, stop_at_first=True)
+            if not ok_l:
+                all_probs += ["(смена конфигурации) " + p for p in probs_l]
+                # система стоит хорошо, мешает только текущая поза робота?
+                for q_cfg in chk.solutions(M_hi, q_now):
+                    if calib_ok(C_hat, q_cfg, True)[0] is not None:
+                        msg = ["калибровка не начата: лазерная система стоит подходяще, но из текущей позы робота "
+                               "нельзя безопасно сменить конфигурацию:"]
+                        msg += ["  - " + p for p in probs_l[:6]]
+                        msg.append("Переведите робот (по суставам, вручную) примерно в %s град над системой "
+                                   "и запустите снова." % cfg_name(q_cfg))
+                        raise LaserTcpError("\n".join(msg))
+            else:
+                q_up = qs_l[-1]
+                sols = chk.solutions(M_hi, q_up)
+                sols.sort(key=lambda q: np.max(np.abs(q - q_up)))
+                self.log("  в текущей конфигурации не проходит; пробую другие конфигурации (%d решений)..." % len(sols))
+                for q_cfg in sols:
+                    v, probs = calib_ok(C_hat, q_cfg, False)
+                    if v is None:
+                        all_probs += ["(конфигурация %s) %s" % (cfg_name(q_cfg), p) for p in probs[:2]]
+                        continue
+                    ok_j, why = chk.check_joint_path(q_up, q_cfg, extra=system_hit)
+                    if not ok_j:
+                        all_probs.append("(конфигурация %s) %s" % (cfg_name(q_cfg), why))
+                        continue
+                    self._transition = {"M_up": M_up, "q_deg": np.degrees(q_cfg).tolist()}
+                    self.log("  будет смена конфигурации: подъём на %.0f мм, поворот по суставам %s -> %s град "
+                             "(наибольший поворот сустава %.0f град; путь проверен на самопересечения, стол и "
+                             "лазерную систему), затем спуск к системе"
+                             % (self.reach_lift_mm, cfg_name(q_up), cfg_name(q_cfg),
+                                math.degrees(np.max(np.abs(q_cfg - q_up)))))
+                    if v != list(orientations):
+                        self.log("  наклоны изменены на %s" % v)
+                    self.log("  все позы достижимы с запасом")
+                    return v
+
+        msg = ["калибровка не начата: робот не может выполнить все позы с запасом "
+               "(центр лучей %s мм)." % np.round(C_hat, 1).tolist()]
         uniq = []
-        for p in probs:
+        for p in all_probs:
             if p not in uniq:
                 uniq.append(p)
-        msg += ["  - " + p for p in uniq[:8]]
-        if len(uniq) > 8:
-            msg.append("  ... ещё %d" % (len(uniq) - 8))
+        msg += ["  - " + p for p in uniq[:10]]
+        if len(uniq) > 10:
+            msg.append("  ... ещё %d" % (len(uniq) - 10))
 
-        # где поставить систему: ближайшая точка сетки, где всё проходит
-        n = self.n
+        # где поставить систему: ближайшая точка сетки, где позы калибровки проходят хоть в одной конфигурации
+        seeds = chk.solutions(M_hi, q_now)
         hstep = self.reach_step_mm
         cands = []
         rng = int(self.reach_search_mm // hstep)
@@ -984,20 +1107,32 @@ class LaserTcpCalibrator:
                         continue
                     cands.append((np.linalg.norm(off), off))
         cands.sort(key=lambda c: c[0])
-        self.log("  ищу место для лазерной системы (%d вариантов)..." % len(cands))
+        self.log("  ищу место для лазерной системы (%d вариантов, %d конфигураций)..." % (len(cands), len(seeds)))
         found = None
         for dist, off in cands:
             C2 = np.asarray(C_hat, float) + off
-            v2, _ = feasible(C2, False, True)
-            if v2 is not None:
-                found = (C2, off, v2)
+            M2, _ = head(C2)
+            for q_seed in seeds:
+                q2 = model.ik(M2, q_seed, iters=100)
+                if q2 is None:
+                    continue
+                v2, _ = calib_ok(C2, q2, True)
+                if v2 is not None:
+                    found = (C2, off, v2)
+                    break
+            if found:
                 break
         if found:
             C2, off, v2 = found
             msg.append("Переместите систему калибровки на %+.0f мм по X, %+.0f мм по Y, %+.0f мм по Z базы робота"
                        % (off[0], off[1], off[2]))
-            msg.append("  (центр лучей примерно в %s мм), поставьте робот инструментом вниз над ней и запустите снова."
-                       % np.round(C2).tolist())
+            msg.append("  (центр лучей примерно в %s мм)." % np.round(C2).tolist())
+            if self.center_from_robot:
+                msg.append("  Затем подведите кончик инструмента на ~%.0f мм над пересечением лучей и запустите снова "
+                           "(центр берётся из положения робота)." % self.preview_height)
+            else:
+                msg.append("  Затем впишите новый center_mm в laser_tcp_config.json (или center_mm: null - "
+                           "тогда центр берётся из положения робота) и запустите снова.")
             if v2 != list(orientations):
                 msg.append("  Там подойдут наклоны %s." % v2)
         else:
@@ -1006,11 +1141,24 @@ class LaserTcpCalibrator:
                        % (self.reach_search_mm, self.reach_search_z_mm))
         raise LaserTcpError("\n".join(msg))
 
+    def _change_config(self):
+        """смена конфигурации по плану check_reach: подъём, поворот по суставам (спуск - в _preview)"""
+        tr = self._transition
+        if not tr:
+            return
+        self.log("смена конфигурации: подъём на %.0f мм" % self.reach_lift_mm)
+        self._move(tr["M_up"])
+        self.log("смена конфигурации: поворот по суставам в %s град" % np.round(tr["q_deg"], 1).tolist())
+        self.robot.move_joint(tr["q_deg"], self.joint_speed_deg_s)
+        self._wait_done(timeout=300.0)
+
     # ---------------- основная функция ----------------
     def calibrate(self, tcp_guess_mm, center_mm, orientations=None, dry_run=False):
         """
         tcp_guess_mm - предполагаемый TCP во фланце (x, y, z), мм, например из CAD;
-        center_mm    - точка пересечения лучей в базе робота (x, y, z), мм (примерно).
+        center_mm    - точка пересечения лучей в базе робота (x, y, z), мм (примерно);
+                       None - взять из текущего положения робота: кончик (по tcp_guess_mm) стоит
+                       на preview_height мм над пересечением лучей.
         orientations - список (ось, угол град): ось 'u1', 'u2' или None; по умолчанию
                        сверху, наклон tilt_deg вокруг луча 1, наклон вокруг луча 2.
         Начальная ориентация - текущая ориентация фланца (инструмент примерно вниз).
@@ -1033,7 +1181,15 @@ class LaserTcpCalibrator:
         self.beam_dh = 0.0                                      # высота луча 2 над лучом 1 (измеряется)
         self.profile = []
         t_hat = np.asarray(tcp_guess_mm, float).copy()
-        C_hat = np.asarray(center_mm, float).copy()
+        self.center_from_robot = center_mm is None
+        if center_mm is None:
+            M = self.robot.get_flange()
+            wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+            C_hat = M[:3, 3] + M[:3, :3] @ t_hat - n * (wr + self.preview_height)
+            self.log("центр лучей по положению робота: %s мм (кончик сейчас на %.0f мм выше)"
+                     % (np.round(C_hat, 1).tolist(), wr + self.preview_height))
+        else:
+            C_hat = np.asarray(center_mm, float).copy()
 
         old_tool = None
         if hasattr(self.robot, "get_tool"):
@@ -1055,8 +1211,17 @@ class LaserTcpCalibrator:
             if self.precheck or dry_run:
                 orientations = self.check_reach(t_hat, C_hat, R0, orientations)
             if dry_run:
-                return {"ok": True, "orientations": orientations}
+                return {"ok": True, "orientations": orientations, "center_mm": C_hat.tolist(),
+                        "change_config_deg": self._transition["q_deg"] if self._transition else None}
             Rs = self._rotations(R0, orientations)
+            if self._transition:
+                if self.confirm is not None:
+                    text = ("Нужна смена конфигурации робота: подъём на %.0f мм, затем поворот по суставам в %s град "
+                            "(путь проверен в модели на самопересечения, стол и лазерную систему), затем спуск к системе.\n"
+                            "Продолжить?" % (self.reach_lift_mm, np.round(self._transition["q_deg"]).tolist()))
+                    if not self.confirm(text):
+                        raise LaserTcpError("калибровка отменена оператором перед сменой конфигурации")
+                self._change_config()
 
             # предварительный подъезд: инструмент вертикально, кончик на preview_height над центром лучей
             if self.preview_height is not None and self.preview_height > 0:

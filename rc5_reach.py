@@ -185,8 +185,9 @@ class ReachChecker:
         self.tool_tip_in_flange = None
         self.tool_len_from_tip = 40.0  # длина тонкой части (фреза) от кончика, не входит в корпус инструмента
 
-    def check_q(self, q):
-        """список нарушений для позы суставов (пусто - всё в порядке) и наименьший запас, мм-эквивалент"""
+    def check_q(self, q, sing=True):
+        """список нарушений для позы суставов (пусто - всё в порядке) и наименьший запас, мм-эквивалент.
+        sing=False - без проверки особых положений (для движения по суставам они не мешают)"""
         bad = []
         margin = 1e9
         jm = math.radians(self.joint_margin_deg)
@@ -196,16 +197,16 @@ class ReachChecker:
                 bad.append("сустав %d: %.0f град у предела (%.0f..%.0f)" % (
                     i + 1, math.degrees(q[i]), math.degrees(self.m.q_min[i]), math.degrees(self.m.q_max[i])))
         sm = math.sin(math.radians(self.sing_margin_deg))
-        if abs(math.sin(q[4])) < sm:
+        if sing and abs(math.sin(q[4])) < sm:
             bad.append("запястье близко к особому положению (сустав 5 = %.0f град)" % math.degrees(q[4]))
-        if abs(math.sin(q[2])) < sm:
+        if sing and abs(math.sin(q[2])) < sm:
             bad.append("рука почти выпрямлена - предел досягаемости (сустав 3 = %.0f град)" % math.degrees(q[2]))
         # общий признак близости к особому положению (в том числе плечевому): наименьшее сингулярное число
         # якобиана (1 рад ~ 200 мм); у RC5 около 110 в обычных позах, 30 - примерно 7-8 град до особого положения
         J = self.m.jacobian(q)
         J[3:, :] *= 200.0
         smin = np.linalg.svd(J, compute_uv=False)[-1]
-        if smin < self.min_sigma:
+        if sing and smin < self.min_sigma:
             bad.append("близко к особому положению (запас подвижности %.0f, нужно не меньше %.0f)" % (smin, self.min_sigma))
         segs = self.m.capsules(q, self.tool_tip_in_flange, self.tool_len_from_tip)
         for i, j in CHECK_PAIRS:
@@ -280,3 +281,56 @@ class ReachChecker:
             if problems and stop_at_first:
                 return False, problems, qs
         return not problems, problems, qs
+
+    def check_joint_path(self, q_a, q_b, step_deg=2.0, extra=None):
+        """движение по суставам по прямой от q_a к q_b: самопересечения, стол, пределы (без особых положений);
+        extra(q) -> текст нарушения или None - дополнительная проверка (например, препятствие)"""
+        q_a = np.asarray(q_a, float); q_b = np.asarray(q_b, float)
+        n = max(1, int(math.ceil(math.degrees(np.max(np.abs(q_b - q_a))) / step_deg)))
+        for k in range(n + 1):
+            q = q_a + (q_b - q_a) * k / n
+            bad, _ = self.check_q(q, sing=False)
+            if not bad and extra is not None:
+                e = extra(q)
+                if e:
+                    bad = [e]
+            if bad:
+                return False, "переход по суставам (%d%% пути): %s" % (100 * k // n, bad[0])
+        return True, ""
+
+    def unwrap_near(self, q, q_ref):
+        """углы q (+-360) ближе всего к q_ref и в пределах суставов"""
+        q = np.array(q, float)
+        for i in range(6):
+            best = None
+            for k in range(-2, 3):
+                v = q[i] + 2 * math.pi * k
+                if v < self.m.q_min[i] or v > self.m.q_max[i]:
+                    continue
+                if best is None or abs(v - q_ref[i]) < abs(best - q_ref[i]):
+                    best = v
+            if best is not None:
+                q[i] = best
+        return q
+
+    def solutions(self, M, q_now, extra_seeds=()):
+        """разные решения обратной задачи (конфигурации) для положения фланца M"""
+        seeds = [np.asarray(q_now, float)] + [np.asarray(x, float) for x in extra_seeds]
+        p = M[:3, 3]
+        a = math.atan2(p[1], p[0])
+        for q1 in (a, a + math.pi, q_now[0], q_now[0] + math.pi):
+            for q2 in (-45.0, -135.0):
+                for q3 in (90.0, -90.0):
+                    for q4 in (-90.0, 90.0):
+                        for q5 in (90.0, -90.0):
+                            seeds.append(np.array([q1, math.radians(q2), math.radians(q3),
+                                                   math.radians(q4), math.radians(q5), q_now[5]]))
+        sols = []
+        for sd in seeds:
+            q = self.m.ik(M, sd, iters=100)
+            if q is None:
+                continue
+            q = self.unwrap_near(q, q_now)
+            if all(np.max(np.abs(np.angle(np.exp(1j * (q - s_))))) > math.radians(15) for s_ in sols):
+                sols.append(q)
+        return sols

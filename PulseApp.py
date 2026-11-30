@@ -1460,7 +1460,8 @@ class PulseApp(QtWidgets.QWidget):
     LASER_TCP_RESULT = "laser_tcp_result.json"
     LASER_TCP_DEFAULT = {
         "tcp_guess_mm": [0.0, 0.0, 150.0],      # предполагаемый TCP во фланце, мм (фреза - центр торца на оси)
-        "center_mm": [400.0, 0.0, 100.0],       # примерная точка пересечения лучей в базе робота, мм
+        "center_mm": None,                      # точка пересечения лучей в базе робота [x, y, z], мм;
+                                                # None (null) - по роботу: кончик стоит на preview_height над лучами
         "tool_axis": [0.0, 0.0, 1.0],           # предполагаемая ось инструмента во фланце (от фланца к кончику)
         "tip": "auto",                          # "auto" - любой осесимметричный кончик (форму меряет сам),
                                                 # "flat" - фреза с плоским торцом, "sphere" - шарик (TCP - центр)
@@ -1485,7 +1486,12 @@ class PulseApp(QtWidgets.QWidget):
         "reach_tool_body_radius": 35.0,         # радиус корпуса шпинделя, мм
         "reach_tool_thin_len": 40.0,            # длина фрезы от кончика до корпуса, мм
         "reach_margin_mm": 20.0,                # запас между звеньями и шпинделем, мм
-        "reach_floor_z_mm": None                # высота стола в базе робота, мм (None - не проверять)
+        "reach_floor_z_mm": None,               # высота стола в базе робота, мм (None - не проверять)
+        "reach_change_config": True,            # при необходимости сменить конфигурацию (turn) по суставам
+        "reach_lift_mm": 100.0,                 # подъём перед сменой конфигурации, мм
+        "joint_speed_deg_s": 15.0,              # скорость поворота по суставам, град/с
+        "reach_system_radius_mm": 70.0,         # габарит лазерной системы для проверки поворота по суставам:
+        "reach_system_top_mm": 20.0             # цилиндр радиусом radius, верх на top выше лучей, мм
     }
 
     def laser_tcp_answer(self, ok):
@@ -1539,7 +1545,7 @@ class PulseApp(QtWidgets.QWidget):
                 continue
             if hasattr(cal, k):
                 setattr(cal, k, tuple(v) if isinstance(v, list) else v)
-        tcp_guess, center = cfg["tcp_guess_mm"], cfg["center_mm"]
+        tcp_guess, center = cfg["tcp_guess_mm"], cfg.get("center_mm")
         robot = self.pulse_robot
 
         def work():
@@ -1547,7 +1553,12 @@ class PulseApp(QtWidgets.QWidget):
             try:
                 if dry_run:
                     r = cal.calibrate(tcp_guess, center, dry_run=True)
-                    print("TCP лазером: проверка пройдена, наклоны " + str(r["orientations"]) + " - можно запускать")
+                    print("TCP лазером: проверка пройдена, центр лучей %s мм, наклоны %s"
+                          % ([round(v, 1) for v in r["center_mm"]], r["orientations"]))
+                    if r.get("change_config_deg"):
+                        print("TCP лазером: при запуске робот сменит конфигурацию (подъём и поворот по суставам в %s град)"
+                              % [round(v) for v in r["change_config_deg"]])
+                    print("TCP лазером: можно запускать")
                     return
                 res = cal.calibrate(tcp_guess, center)
                 with open(self.LASER_TCP_RESULT, "w", encoding="utf-8") as f:
