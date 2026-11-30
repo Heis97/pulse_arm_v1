@@ -1425,6 +1425,14 @@ class PulseApp(QtWidgets.QWidget):
         self.but_laser_tcp_check.setGeometry(QtCore.QRect(850, 720, 150, 30))
         self.but_laser_tcp_check.clicked.connect(lambda: self.laser_tcp_start(dry_run=True))
 
+        # подтверждение после подъезда над системой калибровки
+        self.but_laser_tcp_go = QPushButton('Продолжить', self)
+        self.but_laser_tcp_go.setGeometry(QtCore.QRect(1010, 720, 100, 30))
+        self.but_laser_tcp_go.clicked.connect(lambda: self.laser_tcp_answer(True))
+        self.but_laser_tcp_cancel = QPushButton('Отмена', self)
+        self.but_laser_tcp_cancel.setGeometry(QtCore.QRect(1120, 720, 80, 30))
+        self.but_laser_tcp_cancel.clicked.connect(lambda: self.laser_tcp_answer(False))
+
 
         #---------------------------------------------------------------------------
         self.but_save_base = QPushButton('Сохранить базу', self)
@@ -1454,7 +1462,10 @@ class PulseApp(QtWidgets.QWidget):
         "tcp_guess_mm": [0.0, 0.0, 150.0],      # предполагаемый TCP во фланце, мм (фреза - центр торца на оси)
         "center_mm": [400.0, 0.0, 100.0],       # примерная точка пересечения лучей в базе робота, мм
         "tool_axis": [0.0, 0.0, 1.0],           # предполагаемая ось инструмента во фланце (от фланца к кончику)
-        "tip": "flat",                          # "flat" - цилиндр с плоским торцом (фреза), "sphere" - шарик
+        "tip": "auto",                          # "auto" - любой осесимметричный кончик (форму меряет сам),
+                                                # "flat" - фреза с плоским торцом, "sphere" - шарик (TCP - центр)
+        "size_guess": 6.0,                      # "auto": примерный наибольший радиус кончика у конца, мм
+        "cross_height": 1.0,                    # "auto": высота луча над нижней точкой при касаниях с боков, мм
         "tool_radius": 1.5,                     # "flat": радиус фрезы, мм
         "ball_radius": 1.0,                     # "sphere": радиус шарика, мм
         "tilt_deg": 45.0,
@@ -1463,15 +1474,24 @@ class PulseApp(QtWidgets.QWidget):
         "beam1_dir": [1.0, 0.0, 0.0],           # направления лучей в базе робота
         "beam2_dir": [0.0, 1.0, 0.0],
         "clear": 5.0, "reorient_lift": 30.0, "side_off": 8.0,
-        "cross_depth": 0.5, "coarse_depth": 4.0, "coarse_span": 10.0, "search_range": 10.0, "backoff": 1.0,
+        "cross_depth": 0.5, "coarse_depth": 4.0, "coarse_span": 15.0, "search_range": 10.0, "backoff": 1.0,
         "v_move": 20.0, "v_fast": 3.0, "v_slow": 0.3,
         "passes": 2,
+        "preview_height": 30.0,                 # перед калибровкой кончик встаёт на эту высоту над центром лучей, мм
         "precheck": True,                       # до движения проверить все позы (досягаемость, самопересечения)
         "reach_tool_body_radius": 35.0,         # радиус корпуса шпинделя, мм
         "reach_tool_thin_len": 40.0,            # длина фрезы от кончика до корпуса, мм
         "reach_margin_mm": 20.0,                # запас между звеньями и шпинделем, мм
         "reach_floor_z_mm": None                # высота стола в базе робота, мм (None - не проверять)
     }
+
+    def laser_tcp_answer(self, ok):
+        """кнопки 'Продолжить' / 'Отмена' после подъезда над системой калибровки"""
+        ev = getattr(self, "_laser_tcp_event", None)
+        if ev is None:
+            return
+        self._laser_tcp_ok = ok
+        ev.set()
 
     def laser_tcp_start(self, dry_run=False):
         """
@@ -1499,7 +1519,18 @@ class PulseApp(QtWidgets.QWidget):
             print("TCP лазером: создан " + self.LASER_TCP_CONFIG + " - впишите предполагаемый TCP и центр системы и нажмите ещё раз")
             return
 
-        cal = LaserTcpCalibrator(PulseRc5Iface(self.pulse_robot))
+        self._laser_tcp_event = threading.Event()
+        self._laser_tcp_ok = False
+
+        def confirm(text):
+            print("TCP лазером: " + text)
+            print("TCP лазером: робот ждёт - кнопка 'Продолжить' или 'Отмена'")
+            self._laser_tcp_event.clear()
+            self._laser_tcp_ok = False
+            self._laser_tcp_event.wait()
+            return self._laser_tcp_ok
+
+        cal = LaserTcpCalibrator(PulseRc5Iface(self.pulse_robot), confirm=confirm)
         for k, v in cfg.items():
             if k in ("tcp_guess_mm", "center_mm"):
                 continue

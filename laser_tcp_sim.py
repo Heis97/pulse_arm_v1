@@ -28,6 +28,29 @@ def line_hits_cylinder(c, up, L, rs, p, u):
     lo, hi = min(a1, a2), max(a1, a2)
     return hi >= 0 and lo <= L
 
+def line_hits_cone(c, up, L, tan_a, p, u, a_min=0.0):
+    # сплошной конус: вершина c, ось up, радиус a*tan_a при 0 <= a <= L
+    w = p - c; k = up
+    a0, ak = w @ k, u @ k
+    t2 = 1 + tan_a * tan_a
+    A = 1 - t2 * ak * ak; B = 2 * (w @ u - t2 * a0 * ak); C = w @ w - t2 * a0 * a0
+    # интервалы s, где A s^2 + B s + C <= 0 и 0 <= a0 + ak s <= L
+    if abs(ak) > 1e-12:
+        s_lo, s_hi = sorted(((a_min - a0) / ak, (L - a0) / ak))
+    else:
+        if a0 < a_min or a0 > L: return False
+        s_lo, s_hi = -1e9, 1e9
+    def neg(s): return A * s * s + B * s + C <= 0
+    if neg(s_lo) or neg(s_hi): return True
+    if abs(A) < 1e-15:
+        return False
+    D = B * B - 4 * A * C
+    if D < 0: return A < 0 and False
+    r1 = (-B - math.sqrt(D)) / (2 * A); r2 = (-B + math.sqrt(D)) / (2 * A)
+    for r in (r1, r2, (r1 + r2) / 2):
+        if s_lo <= r <= s_hi and neg(r): return True
+    return False
+
 class SimRobot:
     def __init__(s, M0, t_true, C_true, r, rs, latency=0.005, noise=0.003, beam2_dz=0.3, seed=0, tip='sphere', axis=(0,0,1)):
         s.tip = tip; s.axis = np.array(axis, float) / np.linalg.norm(axis)
@@ -74,12 +97,24 @@ class SimRobot:
         p, u = s.beams[i]
         if s.tip == 'flat':
             return line_hits_cylinder(c, up, 80.0, s.rs, p, u)
+        if s.tip == 'pen':
+            # шарик радиуса s.r (центр в c), касательный к нему конус с половиной угла s.rs градусов
+            v = p - c
+            if np.linalg.norm(v - u * (v @ u)) < s.r: return True
+            al = math.radians(s.rs); ta = math.tan(al)
+            apex = c - up * (s.r / math.sin(al))
+            a_t = (s.r / math.sin(al)) * math.cos(al) ** 2
+            return line_hits_cone(apex, up, 12.0, ta, p, u, a_min=a_t)
+        if s.tip == 'cone':
+            # ручка: конус (половина угла s.rs градусов) 10 мм, дальше корпус-цилиндр
+            ta = math.tan(math.radians(s.rs))
+            return line_hits_cone(c, up, 10.0, ta, p, u) or line_hits_cylinder(c + up * 10.0, up, 70.0, 10.0 * ta, p, u)
         v = c - p
         if np.linalg.norm(v - u * (v @ u)) < s.r: return True
         a = c + up * math.sqrt(max(s.r**2 - s.rs**2, 0)); b = c + up * 80
         return seg_line_dist(a, b, p, u) < s.rs
 
-def run(tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
+def run(calib=None, cross_depth=0.5, tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
     R0 = axis_angle([1, 0, 0], math.pi) @ axis_angle([0,0,1], 0.3)   # инструмент вниз, примерно
     R0 = axis_angle([0.3, 1, 0], math.radians(3)) @ R0                # не совсем вертикально
     p0 = np.array(C_guess) + np.array([0, 0, 40]) - R0 @ np.array(t_guess)
@@ -88,9 +123,15 @@ def run(tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3
     sim.beams = [(sim.C, b1), (sim.C + np.array([0, 0, 0.3]), b2)]
     cal = LaserTcpCalibrator(sim, log=(lambda *a: None) if quiet else print)
     cal.beam1_dir = tuple(b1); cal.beam2_dir = tuple(b2)
-    cal.ball_radius = r; cal.tip = tip; cal.tool_radius = rs; cal.tool_axis = axis
+    cal.ball_radius = r; cal.tip = 'sphere' if tip == 'cone' else tip; cal.tool_radius = rs; cal.tool_axis = axis
+    if tip == 'cone': cal.ball_radius = 0.0
+    if tip == 'pen': cal.tip = 'sphere'; cal.ball_radius = r; cal.cross_depth = cross_depth
+    if calib == 'auto': cal.tip = 'auto'
     res = cal.calibrate(t_guess, C_guess)
-    err = np.array(res['tcp_mm']) - np.array(t_true)
+    t_exp = np.array(t_true, float)
+    if calib == 'auto' and tip in ('pen', 'sphere'):
+        t_exp = t_exp + np.array(axis, float) / np.linalg.norm(axis) * r   # конец оси - низ шарика
+    err = np.array(res['tcp_mm']) - t_exp
     print(f"r={r} seed={seed}: TCP {np.round(res['tcp_mm'],3)}  ошибка {np.round(err,3)} |{np.linalg.norm(err):.3f}| мм, СКО {res['rms_mm']:.4f}, центр {np.round(res['center_mm'],3)}, время {sim.t/60:.1f} мин")
     return err
 
