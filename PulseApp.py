@@ -562,9 +562,11 @@ class RobPosThread(QtCore.QThread):
             self.pulse_arm.cur_angles = pose_pulse.angles
             self.target_pos_servo = pose_pulse.angles
 
-            inp0 = int(self.pulse_arm.get_input(0))
-            if inp0==1:
-                self.pulse_arm.freeze()
+            # во время калибровки TCP лазером входы опрашивает и робот останавливает она сама
+            if not getattr(self.pulse_arm, "laser_calib_running", False):
+                inp0 = int(self.pulse_arm.get_input(0))
+                if inp0==1:
+                    self.pulse_arm.freeze()
             #print(inp0)
             #print(self.pulse_arm.cur_angles)
             """#print(self.pulse_arm.cur_angles)
@@ -1415,6 +1417,10 @@ class PulseApp(QtWidgets.QWidget):
         self.but_comp_tcp_rotate.setGeometry(QtCore.QRect(30, 720, 100, 30))
         self.but_comp_tcp_rotate.clicked.connect(self.comp_tcp_rotate)
 
+        self.but_laser_tcp = QPushButton('TCP лазером', self)
+        self.but_laser_tcp.setGeometry(QtCore.QRect(700, 720, 140, 30))
+        self.but_laser_tcp.clicked.connect(self.laser_tcp_start)
+
 
         #---------------------------------------------------------------------------
         self.but_save_base = QPushButton('Сохранить базу', self)
@@ -1436,6 +1442,84 @@ class PulseApp(QtWidgets.QWidget):
         rot = self.settins_pulse.tools[self.combo_tools.currentText()]['tcp']['rotation']
         self.current_tool = tool_info(position([tcp[0][0],tcp[1][0],tcp[2][0]],[rot['roll'],rot['pitch'],rot['yaw']]))
 
+
+    # ---------------- калибровка TCP лазерной системой (laser_tcp.py) ----------------
+    LASER_TCP_CONFIG = "laser_tcp_config.json"
+    LASER_TCP_RESULT = "laser_tcp_result.json"
+    LASER_TCP_DEFAULT = {
+        "tcp_guess_mm": [0.0, 0.0, 150.0],      # предполагаемый TCP во фланце (центр сферы кончика), мм
+        "center_mm": [400.0, 0.0, 100.0],       # примерная точка пересечения лучей в базе робота, мм
+        "ball_radius": 1.0,                     # радиус сферы на кончике, мм (0 - острый кончик)
+        "tilt_deg": 45.0,
+        "input_beam1": 0, "input_beam2": 1,     # входы лучей
+        "blocked_level": True,                  # значение входа, когда луч перекрыт
+        "beam1_dir": [1.0, 0.0, 0.0],           # направления лучей в базе робота
+        "beam2_dir": [0.0, 1.0, 0.0],
+        "clear": 5.0, "reorient_lift": 30.0, "side_off": 8.0,
+        "cross_depth": 0.5, "coarse_depth": 4.0, "coarse_span": 10.0, "search_range": 10.0, "backoff": 1.0,
+        "v_move": 20.0, "v_fast": 3.0, "v_slow": 0.3,
+        "passes": 2
+    }
+
+    def laser_tcp_start(self):
+        """
+        Робот: инструмент примерно вниз, кончик над лазерной системой. Параметры - в laser_tcp_config.json
+        (при первом нажатии создаётся с примерными значениями - поправьте их и нажмите ещё раз).
+        Работа идёт в отдельном потоке, ход - в консоли; результат - в laser_tcp_result.json и в текущий инструмент.
+        """
+        import threading
+        from laser_tcp import LaserTcpCalibrator, PulseRc5Iface
+        if self.pulse_robot is None or self.pulse_robot.controller_v3 is not RobotType.pulse_v36b:
+            print("TCP лазером: нужен подключённый робот RC5 (v36b)")
+            return
+        if self.pulse_robot.servo_running:
+            print("TCP лазером: сначала выключите режим servo")
+            return
+        if getattr(self.pulse_robot, "laser_calib_running", False):
+            print("TCP лазером: калибровка уже идёт")
+            return
+        try:
+            with open(self.LASER_TCP_CONFIG, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except FileNotFoundError:
+            with open(self.LASER_TCP_CONFIG, "w", encoding="utf-8") as f:
+                json.dump(self.LASER_TCP_DEFAULT, f, ensure_ascii=False, indent=2)
+            print("TCP лазером: создан " + self.LASER_TCP_CONFIG + " - впишите предполагаемый TCP и центр системы и нажмите ещё раз")
+            return
+
+        cal = LaserTcpCalibrator(PulseRc5Iface(self.pulse_robot))
+        for k, v in cfg.items():
+            if k in ("tcp_guess_mm", "center_mm"):
+                continue
+            if hasattr(cal, k):
+                setattr(cal, k, tuple(v) if isinstance(v, list) else v)
+        tcp_guess, center = cfg["tcp_guess_mm"], cfg["center_mm"]
+        robot = self.pulse_robot
+
+        def work():
+            robot.laser_calib_running = True
+            try:
+                res = cal.calibrate(tcp_guess, center)
+                with open(self.LASER_TCP_RESULT, "w", encoding="utf-8") as f:
+                    json.dump(res, f, ensure_ascii=False, indent=2)
+                t = res["tcp_mm"]
+                print("TCP лазером: TCP = %.3f %.3f %.3f мм, центр системы = %s мм, СКО %.4f мм"
+                      % (t[0], t[1], t[2], [round(v, 3) for v in res["center_mm"]], res["rms_mm"]))
+                # как "Расч. точку TCP": ориентация - от выбранного инструмента; сохранить - "Сохранить инструмент"
+                rot = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+                try:
+                    rot = self.settins_pulse.tools[self.combo_tools.currentText()]['tcp']['rotation']
+                except Exception:
+                    pass
+                self.current_tool = tool_info(position([t[0] / 1000.0, t[1] / 1000.0, t[2] / 1000.0],
+                                                       [rot['roll'], rot['pitch'], rot['yaw']]))
+                print("TCP лазером: записан в текущий инструмент (сохранить - кнопка 'Сохранить инструмент')")
+            except Exception as e:
+                print("TCP лазером: ОШИБКА: " + str(e))
+            finally:
+                robot.laser_calib_running = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def comp_tcp_rotate(self):
         ps = self.buffer_positions
