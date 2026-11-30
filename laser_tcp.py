@@ -242,6 +242,11 @@ class LaserTcpCalibrator:
         self.profile_heights = (0.03, 0.06, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0)  # "auto": высоты профиля, мм
         self.profile = []
         self.axis_tilt_deg = (0.0, 0.0)
+        # --- измерение оси инструмента (окно системы сквозное, инструмент проходит лучи насквозь) ---
+        self.axis_probe = False            # в начале измерить ось инструмента во фланце
+        self.axis_heights = (15.0, 40.0)   # высоты касаний над кончиком (должны быть меньше вылета), мм
+        self.coarse_tilted = True          # грубый поиск и при наклонах (False - только сверху: в узком окне
+                                           # наклонённый инструмент может задеть стенки)
         self.tool_axis = (0.0, 0.0, 1.0)   # ось инструмента во фланце (от фланца к кончику)
         self.tilt_deg = 45.0               # наклон для боковых ориентаций
         self.make_vertical = True          # начальную ориентацию выровнять осью Z фланца строго вниз
@@ -425,7 +430,7 @@ class LaserTcpCalibrator:
 
         # 0. грубо в плане: нижняя точка кончика ниже лучей на coarse_depth, луч перекрывает тело инструмента
         #    при любой ошибке по высоте меньше coarse_depth; только быстрый поиск
-        if coarse:
+        if coarse and (self.coarse_tilted or sin_t < 0.05):
             low = n * (b - self.coarse_depth)
             dist = 2 * self.coarse_span + self.search_range
             for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
@@ -599,7 +604,7 @@ class LaserTcpCalibrator:
             self._move(path)
 
         # 0. грубо в плане (первый проход): тело инструмента ниже лучей на coarse_depth
-        if coarse:
+        if coarse and (self.coarse_tilted or sin_t < 0.05):
             dist = 2 * self.coarse_span + self.search_range
             for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
                 pts = []
@@ -752,6 +757,91 @@ class LaserTcpCalibrator:
             if not self.confirm(text):
                 raise LaserTcpError("калибровка отменена оператором после подъезда к системе")
 
+    def _calibrate_axis(self, R0, t_hat, C_hat):
+        """
+        Ось инструмента во фланце: инструмент вертикален (по текущей оценке оси), касания лучей с двух сторон
+        на двух высотах над кончиком (axis_heights). Середины касаний - точки оси (для осесимметричного
+        стержня - при любом небольшом наклоне); по разнице на двух высотах - направление оси.
+        Окно системы должно быть сквозным: кончик уходит ниже лучей на axis_heights[-1].
+        Возвращает (ось во фланце, новая вертикальная ориентация, уточнённый центр в плане).
+        """
+        u1, u2, n = self.u1, self.u2, self.n
+        R = R0
+        C_hat = np.asarray(C_hat, float).copy()
+        sz = self.size_guess if self.tip == "auto" else max(self.tool_radius, self.ball_radius)
+
+        def flange_at(center, h_flange=None):
+            M = make_M(R, center - R @ t_hat)
+            if h_flange is not None:
+                M[:3, 3] += n * (h_flange - n @ M[:3, 3])
+            return M
+
+        def goto_M(M):
+            cur = self.robot.get_flange()
+            up_h = n @ C_hat + self.clear + sz
+            path = []
+            for Mx in (cur, M):
+                Ms = Mx.copy()
+                Ms[:3, 3] += n * (up_h - n @ (Mx[:3, 3] + R @ t_hat))
+                path.append(Ms)
+            path.append(M)
+            self._move(path)
+
+        self.log("ось инструмента: касания на высотах %s мм над кончиком" % (list(self.axis_heights),))
+        # грубо в плане
+        dist = 2 * self.coarse_span + self.search_range
+        for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
+            pts = []
+            for sgn in (+1, -1):
+                c0 = C_hat + beam_u * self.side_off + move_u * (sgn * self.coarse_span) - n * self.coarse_depth
+                M0 = flange_at(c0)
+                goto_M(M0)
+                pts.append(self._touch(M0, -sgn * move_u, dist, (inp,), slow=False))
+            m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
+            C_hat += move_u * (move_u @ (m + R @ t_hat) - move_u @ C_hat)
+        # высота кончика (луч 1)
+        above = C_hat + u1 * self.side_off + n * (self.clear + sz)
+        MA = flange_at(above)
+        goto_M(MA)
+        hit = self._touch(MA, -n, self.clear + sz + self.search_range, (self.input_beam1,))
+        z1 = n @ hit[:3, 3]
+        span = sz + self.clear
+        dist = 2 * span + self.search_range
+        mids = {}
+        for H in self.axis_heights:
+            for beam_u, move_u, inp, dh in ((u1, u2, self.input_beam1, 0.0), (u2, u1, self.input_beam2, self.beam_dh)):
+                pts = []
+                for sgn in (+1, -1):
+                    c0 = C_hat + beam_u * self.side_off + move_u * (sgn * span)
+                    M0 = flange_at(c0, z1 + dh - H)
+                    goto_M(M0)
+                    pts.append(self._touch(M0, -sgn * move_u, dist, (inp,)))
+                m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
+                mids[(H, inp)] = move_u @ (m + R @ t_hat)     # оценка TCP поперёк луча, когда ось на луче
+        cur = self.robot.get_flange()
+        up = cur.copy(); up[:3, 3] += n * (self.axis_heights[-1] + self.clear + sz)
+        self._move(up)
+        H0, H1 = self.axis_heights[0], self.axis_heights[-1]
+        # ось на высоте H смещена от кончика на up_h * H / up_n; середины - это где оценка TCP, когда ось на
+        # луче: чем выше точка оси смещена в +u, тем дальше в -u оценка TCP -> наклон k = -(dmid / dH)
+        k2 = -(mids[(H1, self.input_beam1)] - mids[(H0, self.input_beam1)]) / (H1 - H0)   # вдоль u2
+        k1 = -(mids[(H1, self.input_beam2)] - mids[(H0, self.input_beam2)]) / (H1 - H0)   # вдоль u1
+        up_b = n + u1 * k1 + u2 * k2
+        d_b = -up_b / np.linalg.norm(up_b)                    # ось в базе: от фланца к кончику
+        axis_new = R.T @ d_b
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, axis_new @ self.axis_f))))
+        self.log("  ось инструмента во фланце %s (было %s), поправка %.3f град"
+                 % (np.round(axis_new, 5).tolist(), np.round(self.axis_f, 5).tolist(), ang))
+        # новая вертикальная ориентация: повернуть фланец так, чтобы ось стала строго вниз
+        ax = np.cross(d_b, -n)
+        s_ = np.linalg.norm(ax)
+        R_new = axis_angle(ax, math.atan2(s_, d_b @ (-n))) @ R if s_ > 1e-12 else R
+        # кончик: продолжение середин к высоте 0 - положение в плане
+        for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
+            m0 = mids[(H0, inp)] - (mids[(H1, inp)] - mids[(H0, inp)]) / (H1 - H0) * H0
+            C_hat += move_u * (m0 - move_u @ C_hat)
+        return axis_new, R_new, C_hat
+
     def _rotations(self, R0, orientations, extra_deg=0.0):
         Rs = []
         for axis, deg in orientations:
@@ -789,6 +879,13 @@ class LaserTcpCalibrator:
             c_start = M_start[:3, 3] + R_prev @ t_hat
             for k in range(1, 11):
                 add(R_prev, c_start + (top - c_start) * k / 10, "подъезд к системе")
+        if self.axis_probe:
+            deep = C_hat - n * (self.axis_heights[-1] + self.search_range)
+            for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                add(R0, deep + u1 * (a * (wr + self.clear + self.search_range)) + u2 * (b * (wr + self.clear + self.search_range)),
+                    "измерение оси: кончик на %.0f мм ниже лучей" % (self.axis_heights[-1] + self.search_range))
+                add(R0, top, "измерение оси, над системой")
+            R_prev = R0
         nominal = self._rotations(R0, orientations)
         extra = self._rotations(R0, orientations, self.reach_extra_deg)
         for (R, label), (Rx, _) in zip(nominal, extra):
@@ -964,6 +1061,15 @@ class LaserTcpCalibrator:
             # предварительный подъезд: инструмент вертикально, кончик на preview_height над центром лучей
             if self.preview_height is not None and self.preview_height > 0:
                 self._preview(t_hat, C_hat, R0)
+
+            if self.axis_probe:
+                axis_new, R0_new, C_new = self._calibrate_axis(R0, t_hat, C_hat)
+                # TCP (конец оси) остаётся на месте: ось поворачивается вокруг кончика
+                self.axis_f = axis_new
+                self.tool_axis = tuple(axis_new)
+                R0 = R0_new
+                C_hat = C_new
+                Rs = self._rotations(R0, orientations)
 
             result = None
             for pas in range(self.passes):

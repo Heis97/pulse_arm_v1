@@ -104,7 +104,8 @@ class SimRobot:
             al = math.radians(s.rs); ta = math.tan(al)
             apex = c - up * (s.r / math.sin(al))
             a_t = (s.r / math.sin(al)) * math.cos(al) ** 2
-            return line_hits_cone(apex, up, 12.0, ta, p, u, a_min=a_t)
+            if line_hits_cone(apex, up, 12.0, ta, p, u, a_min=a_t): return True
+            return line_hits_cylinder(apex + up * 12.0, up, 70.0, 12.0 * ta, p, u)
         if s.tip == 'cone':
             # ручка: конус (половина угла s.rs градусов) 10 мм, дальше корпус-цилиндр
             ta = math.tan(math.radians(s.rs))
@@ -114,7 +115,7 @@ class SimRobot:
         a = c + up * math.sqrt(max(s.r**2 - s.rs**2, 0)); b = c + up * 80
         return seg_line_dist(a, b, p, u) < s.rs
 
-def run(calib=None, cross_depth=0.5, tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
+def run(axis_guess=None, probe=False, calib=None, cross_depth=0.5, tip='sphere', axis=(0,0,1), beam_rot_deg=0.0, r=1.5, rs=1.2, t_true=(2.3, -1.7, 151.4), t_guess=(0, 0, 150), C_true=(400, 50, 100), C_guess=(401.5, 48.8, 101.2), seed=0, quiet=True):
     R0 = axis_angle([1, 0, 0], math.pi) @ axis_angle([0,0,1], 0.3)   # инструмент вниз, примерно
     R0 = axis_angle([0.3, 1, 0], math.radians(3)) @ R0                # не совсем вертикально
     p0 = np.array(C_guess) + np.array([0, 0, 40]) - R0 @ np.array(t_guess)
@@ -127,11 +128,17 @@ def run(calib=None, cross_depth=0.5, tip='sphere', axis=(0,0,1), beam_rot_deg=0.
     if tip == 'cone': cal.ball_radius = 0.0
     if tip == 'pen': cal.tip = 'sphere'; cal.ball_radius = r; cal.cross_depth = cross_depth
     if calib == 'auto': cal.tip = 'auto'
+    if axis_guess is not None: cal.tool_axis = axis_guess
+    if probe:
+        cal.axis_probe = True; cal.coarse_tilted = False
+        cal.size_guess = 4.0; cal.clear = 4.0; cal.side_off = 6.0
+        cal.coarse_span = 10.0; cal.coarse_depth = 3.0; cal.search_range = 6.0
     res = cal.calibrate(t_guess, C_guess)
     t_exp = np.array(t_true, float)
     if calib == 'auto' and tip in ('pen', 'sphere'):
         t_exp = t_exp + np.array(axis, float) / np.linalg.norm(axis) * r   # конец оси - низ шарика
     err = np.array(res['tcp_mm']) - t_exp
+    if probe: print('  ось найдена', np.round(cal.axis_f, 5), ' истинная', np.round(np.array(axis)/np.linalg.norm(axis), 5))
     print(f"r={r} seed={seed}: TCP {np.round(res['tcp_mm'],3)}  ошибка {np.round(err,3)} |{np.linalg.norm(err):.3f}| мм, СКО {res['rms_mm']:.4f}, центр {np.round(res['center_mm'],3)}, время {sim.t/60:.1f} мин")
     return err
 
