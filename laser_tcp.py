@@ -268,6 +268,9 @@ class LaserTcpCalibrator:
         self.cross_depth = 0.5             # на какой высоте над низом кончика луч режет кончик при поиске краёв
         self.search_range = 10.0           # запас поиска за ожидаемым положением луча
         self.backoff = 1.0                 # отход перед медленным поиском
+        self.direct_moves = True           # переезды между касаниями по прямой (лучи - это свет, их можно
+                                           # пересекать; окно сквозное). False - как раньше: подъём над лучами
+        self.approach_margin = 1.5         # профиль: поиск края начинается на столько дальше ожидаемого края, мм
         self.coarse = True                 # грубый поиск лучей в плане перед точными касаниями (первый проход)
         self.coarse_depth = 4.0            # на сколько ниже лучей опускается оценка кончика при грубом поиске, мм
         self.coarse_span = 15.0            # с какого расстояния от луча начинается грубый поиск, мм
@@ -314,8 +317,15 @@ class LaserTcpCalibrator:
             self.robot.sleep(self.poll_s)
 
     def _move(self, Ms, speed=None):
-        self.robot.move_linear(Ms, speed or self.v_move)
-        self._wait_done()
+        speed = speed or self.v_move
+        # время по длине пути (фланец), с запасом на разгон и поворот
+        cur = self.robot.get_flange()
+        L, prev = 0.0, cur
+        for M in ([Ms] if isinstance(Ms, np.ndarray) else Ms):
+            L += np.linalg.norm(M[:3, 3] - prev[:3, 3]) + 100.0 * np.linalg.norm(rot_log(M[:3, :3] @ prev[:3, :3].T))
+            prev = M
+        self.robot.move_linear(Ms, speed)
+        self._wait_done(timeout=L / speed * 3.0 + 30.0)
 
     def _search(self, M_from, direction, dist, inputs, speed):
         """
@@ -326,7 +336,7 @@ class LaserTcpCalibrator:
         M_to[:3, 3] = M_from[:3, 3] + np.asarray(direction) * dist
         self.robot.move_linear(M_to, speed)
         t0 = self.robot.now()
-        timeout = dist / speed * 1.5 + 5.0
+        timeout = dist / speed * 3.0 + 15.0
         t_free = self.robot.now()
         while True:
             if self._blocked(inputs):
@@ -341,7 +351,9 @@ class LaserTcpCalibrator:
                 return None
             if self.robot.now() - t0 > timeout:
                 self.robot.stop()
-                raise LaserTcpError("поиск луча: превышено время")
+                raise LaserTcpError("поиск луча: превышено время (%.0f с на %.1f мм при %.2f мм/с) - "
+                                    "робот едет медленнее заданного? проверьте ограничение скорости на контроллере"
+                                    % (timeout, dist, speed))
             self.robot.sleep(self.poll_s)
 
     def _touch(self, M_start, direction, dist, inputs, slow=True):
@@ -648,6 +660,8 @@ class LaserTcpCalibrator:
             return M
 
         def goto_M(M):
+            if self.direct_moves:
+                return                      # _touch сам едет в начальную точку по прямой
             cur = self.robot.get_flange()
             up_h = n @ C_hat + self.clear + self.size_guess
             path = []
@@ -683,15 +697,20 @@ class LaserTcpCalibrator:
         span = self.size_guess + self.clear
         dist = 2 * span + self.search_range
 
-        def cross(beam_u, move_u, inp, dh, H):
-            """касания луча с двух сторон, луч на H выше нижней точки; середина и полуширина"""
+        def cross(beam_u, move_u, inp, dh, H, est_half=None):
+            """касания луча с двух сторон, луч на H выше нижней точки; середина и полуширина.
+            est_half - ожидаемая полуширина: поиск начинается ближе к краю (быстрее)"""
             h = z1 + dh - H
+            sp, dd = span, dist
+            if est_half is not None:
+                sp = min(span, max(0.0, est_half) + self.approach_margin)
+                dd = 2 * sp + self.search_range
             pts = []
             for sgn in (+1, -1):
-                c0 = C_hat + beam_u * self.side_off + move_u * (sgn * span)
+                c0 = C_hat + beam_u * self.side_off + move_u * (sgn * sp)
                 M0 = flange_at(c0, h)
                 goto_M(M0)
-                pts.append(self._touch(M0, -sgn * move_u, dist, (inp,)))
+                pts.append(self._touch(M0, -sgn * move_u, dd, (inp,)))
             m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
             half = (move_u @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
             return m, half
@@ -702,13 +721,29 @@ class LaserTcpCalibrator:
             # уже известен (от оценки TCP не зависит) - только две высоты для положения оси
             heights = self.profile_heights if not self.profile else (self.profile_heights[0], self.profile_heights[-1])
             prof, mids2 = [], []
+
+            def est(H):
+                """ожидаемая полуширина на высоте H: по уже измеренному профилю (продолжение по двум точкам)"""
+                pr = self.profile or prof
+                if not pr:
+                    return None
+                if self.profile and len(pr) > 1:
+                    return self._profile_r(H)
+                if len(pr) == 1:
+                    return pr[-1][1] + (H - pr[-1][0])          # не круче 45 град
+                (h0, r0), (h1, r1) = pr[-2], pr[-1]
+                k = max(0.0, (r1 - r0) / max(h1 - h0, 1e-6))
+                return r1 + max(k, 0.5) * (H - h1)
+
             for H in heights:
-                m, half = cross(u1, u2, self.input_beam1, 0.0, H)
+                m, half = cross(u1, u2, self.input_beam1, 0.0, H, est(H))
                 prof.append((H, half))
                 mids2.append((H, u2 @ (m + R @ t_hat)))
             mids1 = []
             for H in (self.profile_heights[0], self.profile_heights[-1]):
-                m, half = cross(u2, u1, self.input_beam2, self.beam_dh, H)
+                pr_ = self.profile or prof
+                e_ = float(np.interp(H, [p[0] for p in pr_], [p[1] for p in pr_]))
+                m, half = cross(u2, u1, self.input_beam2, self.beam_dh, H, e_)
                 mids1.append((H, u1 @ (m + R @ t_hat)))
             if not self.profile:
                 self.profile = prof
@@ -834,6 +869,8 @@ class LaserTcpCalibrator:
         tol = [self.axis_height_tol]       # пока высота лучей не измерена - переезды выше на tol
 
         def goto_M(M):
+            if self.direct_moves:
+                return                      # _touch сам едет в начальную точку по прямой
             cur = self.robot.get_flange()
             up_h = n @ C_hat + self.clear + sz + tol[0]
             path = []
