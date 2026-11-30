@@ -541,10 +541,12 @@ class RobPosThread(QtCore.QThread):
         #i+=1
         #print(i)
         #try:
-        dt_cur = datetime.now().microsecond - self.mcs
-        if(dt_cur>1900):
-            print(dt_cur)
-        self.mcs =datetime.now().microsecond
+        # период опроса робота (цикл рассчитан на 1 мс); долгие паузы - задержки связи с контроллером
+        t_cur = time.perf_counter()
+        dt_cur = (t_cur - getattr(self, "_t_prev", t_cur)) * 1e6     # мкс
+        self._t_prev = t_cur
+        if dt_cur > 50000:
+            print("опрос робота: пауза %.0f мс" % (dt_cur / 1000))
         if self.pulse_arm.servo_running:
             pose_pulse = self.pulse_arm.get_pose()
             self.pulse_arm.cur_angles = pose_pulse.angles

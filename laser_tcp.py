@@ -253,6 +253,8 @@ class LaserTcpCalibrator:
         # --- измерение оси инструмента (окно системы сквозное, инструмент проходит лучи насквозь) ---
         self.axis_probe = False            # в начале измерить ось инструмента во фланце
         self.axis_heights = (15.0, 40.0)   # высоты касаний над кончиком (должны быть меньше вылета), мм
+        self.axis_height_tol = 10.0        # на сколько может ошибаться высота центра лучей до измерения оси, мм
+                                           # (центр задан на глаз): грубый поиск глубже, переезды выше
         self.coarse_tilted = True          # грубый поиск и при наклонах (False - только сверху: в узком окне
                                            # наклонённый инструмент может задеть стенки)
         self.tool_axis = (0.0, 0.0, 1.0)   # ось инструмента во фланце (от фланца к кончику)
@@ -274,6 +276,10 @@ class LaserTcpCalibrator:
         self.v_fast = 3.0
         self.v_slow = 0.3
         self.poll_s = 0.002
+        self.max_latency_s = 0.03          # медленное касание повторяется, если от последнего опроса со свободным
+                                           # лучом до чтения положения прошло больше (задержки связи с роботом)
+        self.latency_retries = 3
+        self.last_latency_s = 0.0
         self.passes = 2                    # проходов (второй - с уточнённым TCP)
         # --- предварительная проверка поз (rc5_reach) ---
         self.precheck = True               # проверить все позы до начала движения
@@ -321,12 +327,16 @@ class LaserTcpCalibrator:
         self.robot.move_linear(M_to, speed)
         t0 = self.robot.now()
         timeout = dist / speed * 1.5 + 5.0
+        t_free = self.robot.now()
         while True:
             if self._blocked(inputs):
                 M_hit = self.robot.get_flange()      # сразу, до остановки
+                # неопределённость момента касания: от последнего опроса со свободным лучом до чтения положения
+                self.last_latency_s = self.robot.now() - t_free
                 self.robot.stop()
                 self._wait_done()
                 return M_hit
+            t_free = self.robot.now()
             if self.robot.is_done():
                 return None
             if self.robot.now() - t0 > timeout:
@@ -343,7 +353,23 @@ class LaserTcpCalibrator:
         direction = direction / np.linalg.norm(direction)
         self._move(M_start)
         if self._blocked(inputs):
-            raise LaserTcpError("луч перекрыт уже в начальной точке поиска (входы %s)" % (inputs,))
+            # луч перекрыт в начальной точке (оценка центра неточная): отойти назад вдоль направления поиска
+            M_free = None
+            steps = max(1, int(math.ceil(self.search_range / max(self.backoff, 0.1))))
+            for k in range(1, steps + 1):
+                Mk = M_start.copy()
+                Mk[:3, 3] -= direction * self.backoff * k
+                self._move(Mk, self.v_fast)
+                self.robot.sleep(0.05)
+                if not self._blocked(inputs):
+                    M_free = Mk
+                    break
+            if M_free is None:
+                raise LaserTcpError("луч перекрыт уже в начальной точке поиска (входы %s) и не освободился при отходе "
+                                    "на %.0f мм" % (inputs, self.backoff * steps))
+            self.log("    луч был перекрыт в начальной точке - отошёл на %.1f мм" % (self.backoff * k))
+            M_start = M_free
+            dist += self.backoff * k
         M_fast = self._search(M_start, direction, dist, inputs, self.v_fast)
         if M_fast is None:
             raise LaserTcpError("луч не найден: инструмент прошёл %.1f мм без перекрытия (входы %s). "
@@ -364,6 +390,19 @@ class LaserTcpCalibrator:
         M_hit = self._search(M_back, direction, self.backoff * 6, inputs, self.v_slow)
         if M_hit is None:
             raise LaserTcpError("медленный поиск не нашёл луч")
+        for _ in range(self.latency_retries):
+            if self.last_latency_s <= self.max_latency_s:
+                break
+            # связь с роботом подвисла в момент касания - положение прочитано поздно: повторить медленный поиск
+            self.log("    задержка связи %.0f мс при касании (%.3f мм) - повторяю"
+                     % (self.last_latency_s * 1000, self.last_latency_s * self.v_slow))
+            self._move(M_back, self.v_fast)
+            self.robot.sleep(0.05)
+            if self._blocked(inputs):
+                raise LaserTcpError("после касания луч остаётся перекрытым")
+            M_hit = self._search(M_back, direction, self.backoff * 6, inputs, self.v_slow)
+            if M_hit is None:
+                raise LaserTcpError("медленный поиск не нашёл луч")
         # отходим назад, чтобы следующий переезд начинался со свободным лучом
         M_away = M_hit.copy()
         M_away[:3, 3] -= direction * self.backoff * 2
@@ -792,9 +831,11 @@ class LaserTcpCalibrator:
                 M[:3, 3] += n * (h_flange - n @ M[:3, 3])
             return M
 
+        tol = [self.axis_height_tol]       # пока высота лучей не измерена - переезды выше на tol
+
         def goto_M(M):
             cur = self.robot.get_flange()
-            up_h = n @ C_hat + self.clear + sz
+            up_h = n @ C_hat + self.clear + sz + tol[0]
             path = []
             for Mx in (cur, M):
                 Ms = Mx.copy()
@@ -804,23 +845,30 @@ class LaserTcpCalibrator:
             self._move(path)
 
         self.log("ось инструмента: касания на высотах %s мм над кончиком" % (list(self.axis_heights),))
-        # грубо в плане
+        # грубо в плане (кончик глубже на tol: высота центра пока известна приблизительно; окно сквозное)
         dist = 2 * self.coarse_span + self.search_range
         for beam_u, move_u, inp in ((u1, u2, self.input_beam1), (u2, u1, self.input_beam2)):
             pts = []
             for sgn in (+1, -1):
-                c0 = C_hat + beam_u * self.side_off + move_u * (sgn * self.coarse_span) - n * self.coarse_depth
+                c0 = C_hat + beam_u * self.side_off + move_u * (sgn * self.coarse_span) - n * (self.coarse_depth + tol[0])
                 M0 = flange_at(c0)
                 goto_M(M0)
                 pts.append(self._touch(M0, -sgn * move_u, dist, (inp,), slow=False))
             m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
             C_hat += move_u * (move_u @ (m + R @ t_hat) - move_u @ C_hat)
-        # высота кончика (луч 1)
-        above = C_hat + u1 * self.side_off + n * (self.clear + sz)
+        self.log("  грубо в плане: центр лучей %s мм" % np.round(C_hat, 2).tolist())
+        # высота кончика (луч 1): начало выше и поиск длиннее на tol
+        above = C_hat + u1 * self.side_off + n * (self.clear + sz + tol[0])
         MA = flange_at(above)
         goto_M(MA)
-        hit = self._touch(MA, -n, self.clear + sz + self.search_range, (self.input_beam1,))
+        hit = self._touch(MA, -n, self.clear + sz + self.search_range + 2 * tol[0], (self.input_beam1,))
         z1 = n @ hit[:3, 3]
+        # высота лучей теперь известна: поправить центр (нижняя точка кончика на луче 1)
+        h_tip = n @ (hit[:3, 3] + R @ t_hat)
+        self.log("  высота луча 1: %.2f мм (по оценке было %.2f мм, разница %+.2f мм)"
+                 % (h_tip, n @ C_hat, h_tip - n @ C_hat))
+        C_hat += n * (h_tip - n @ C_hat)
+        tol[0] = 0.0
         span = sz + self.clear
         dist = 2 * span + self.search_range
         mids = {}
@@ -1244,7 +1292,8 @@ class LaserTcpCalibrator:
                 for R, label in Rs:
                     self._reorient(R_prev, R, t_hat, C_hat)
                     meas = self._measure_auto if self.tip == "auto" else self._measure_orientation
-                    rows, rhs = meas(R, t_hat, C_hat, label, coarse=self.coarse and pas == 0)
+                    # после измерения оси центр в плане и по высоте уже известен - грубый поиск не нужен
+                    rows, rhs = meas(R, t_hat, C_hat, label, coarse=self.coarse and pas == 0 and not self.axis_probe)
                     A.append(rows); b.append(rhs)
                     R_prev = R
                 A = np.vstack(A); b = np.concatenate(b)
