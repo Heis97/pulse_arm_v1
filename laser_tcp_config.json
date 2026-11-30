@@ -1,0 +1,60 @@
+{
+  "tcp_guess_mm": [
+    100.0,
+    -100.0,
+    38.0
+  ],
+  "center_mm": [
+    -450.0,
+    -150.0,
+    150.0
+  ],
+  "tool_axis": [
+    0.7033,
+    -0.7109,
+    0.0006
+  ],
+  "tip": "auto",
+  "size_guess": 4.0,
+  "cross_height": 1.0,
+  "axis_probe": true,
+  "axis_heights": [
+    15.0,
+    40.0
+  ],
+  "coarse_tilted": false,
+  "tool_radius": 1.5,
+  "ball_radius": 1.0,
+  "tilt_deg": 45.0,
+  "input_beam1": 0,
+  "input_beam2": 1,
+  "blocked_level": true,
+  "beam1_dir": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "beam2_dir": [
+    0.0,
+    1.0,
+    0.0
+  ],
+  "clear": 4.0,
+  "reorient_lift": 30.0,
+  "side_off": 6.0,
+  "cross_depth": 0.5,
+  "coarse_depth": 3.0,
+  "coarse_span": 10.0,
+  "search_range": 6.0,
+  "backoff": 1.0,
+  "v_move": 20.0,
+  "v_fast": 3.0,
+  "v_slow": 0.3,
+  "passes": 2,
+  "preview_height": 30.0,
+  "precheck": true,
+  "reach_tool_body_radius": 25.0,
+  "reach_tool_thin_len": 50.0,
+  "reach_margin_mm": 20.0,
+  "reach_floor_z_mm": 0.0
+}
