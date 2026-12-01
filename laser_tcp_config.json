@@ -1,8 +1,8 @@
 {
   "tcp_guess_mm": [
-    70.0,
-    -70.0,
-    8.0
+    70.6,
+    -75.8,
+    5.0
   ],
   "center_mm": null,
   "tool_axis": [
@@ -45,7 +45,7 @@
   "backoff": 1.0,
   "v_move": 20.0,
   "v_fast": 10.0,
-  "v_slow": 4.0,
+  "v_slow": 3.0,
   "passes": 1,
   "preview_height": 2.0,
   "precheck": true,

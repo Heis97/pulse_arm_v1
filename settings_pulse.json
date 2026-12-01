@@ -50,6 +50,23 @@
                     "blend": 0.0,
                     "actions": null
                }
+          },
+          "new_tool": {
+               "name": "unnamed_tool",
+               "tcp": {
+                    "point": {
+                         "x": 0.07063045455762802,
+                         "y": -0.07579813623295166,
+                         "z": 0.005023748963821341
+                    },
+                    "rotation": {
+                         "roll": 0,
+                         "pitch": 0,
+                         "yaw": 0
+                    },
+                    "blend": 0.0,
+                    "actions": null
+               }
           }
      },
      {
