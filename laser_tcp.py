@@ -6,6 +6,13 @@
 Входы робота: input_beam1, input_beam2; blocked_level - значение входа, когда луч перекрыт.
 
 Форма кончика (tip):
+  "axial"  - любой осесимметричный кончик, без измерения профиля (рекомендуется); TCP = конец оси.
+             Сначала измеряется ось (axis_probe, обязательно), затем сверху и с наклонами с 4 сторон
+             (вокруг луча 1 и луча 2 в обе стороны) для луча, перпендикулярного оси и проходящего через неё:
+             центрирование касаниями с двух сторон движением поперёк оси и касание кончиком вдоль оси.
+             Обе операции точны для любой формы кончика. Глубина срабатывания (насколько кончик заходит в
+             луч конечной толщины) уходит в длину TCP вдоль оси - поправка axial_delta_mm. Подробно - у
+             _measure_axial.
   "auto"   - любой осесимметричный кончик (ручка, шарик, штифт, раскрученная фреза); TCP = конец оси.
              Сверху робот меряет профиль кончика (радиус на нескольких высотах), при наклонах по нему
              считается, насколько нижняя точка ниже конца оси и куда смещена середина касаний. Подробно -
@@ -250,6 +257,13 @@ class LaserTcpCalibrator:
         self.profile_heights = (0.03, 0.06, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0)  # "auto": высоты профиля, мм
         self.profile = []
         self.axis_tilt_deg = (0.0, 0.0)
+        # "axial": центрирование движением поперёк оси и касание кончиком вдоль оси (форма не нужна)
+        self.axial_cross_mm = 1.5          # на каком расстоянии от конца по оси луч режет инструмент при центрировании
+        self.axial_cross_first_mm = 6.0    # то же при наклонах в первом проходе (TCP ещё известен грубо:
+                                           # луч должен попасть в тело при ошибке оценки в несколько мм)
+        self.axial_delta_mm = 0.0          # поправка длины: на сколько кончик заходит в луч до срабатывания
+                                           # (толщина луча); прибавляется к TCP вдоль оси
+        self._axial_half = None
         # --- измерение оси инструмента (окно системы сквозное, инструмент проходит лучи насквозь) ---
         self.axis_probe = False            # в начале измерить ось инструмента во фланце
         self.axis_heights = (15.0, 40.0)   # высоты касаний над кончиком (должны быть меньше вылета), мм
@@ -296,6 +310,7 @@ class LaserTcpCalibrator:
         self.reach_floor_z_mm = None       # стол в базе робота (Z, мм): звенья не ниже; None - не проверять
         self.reach_tool_body_radius = 35.0 # радиус корпуса инструмента (шпинделя), мм
         self.reach_tool_thin_len = 40.0    # длина тонкой части от кончика (фреза), не входит в корпус, мм
+        self.reach_tilt_scales = (1.0, 0.75, 0.55)  # "axial": если не проходит - наклон меньше (доля tilt_deg)
         self.reach_change_config = True    # если в текущей конфигурации (turn) не проходит - сменить её:
                                            # подъём, поворот по суставам (путь проверяется на самопересечения), спуск
         self.reach_lift_mm = 100.0         # подъём перед сменой конфигурации и высота поворота над системой, мм
@@ -306,6 +321,12 @@ class LaserTcpCalibrator:
         self.center_from_robot = False
 
     # ---------------- вспомогательное ----------------
+    def _wr(self):
+        """примерный радиус кончика для зазоров"""
+        if self.tip in ("auto", "axial"):
+            return self.size_guess
+        return self.tool_radius if self.tip == "flat" else self.ball_radius
+
     def _blocked(self, inputs):
         return any(self.robot.get_input(i) == self.blocked_level for i in inputs)
 
@@ -807,6 +828,107 @@ class LaserTcpCalibrator:
         self._move(up)
         return np.array(rows), np.array(rhs)
 
+    # ---------------- режим "axial": центрирование поперёк оси, касание вдоль оси ----------------
+    def _measure_axial(self, R, t_hat, C_hat, label, coarse=False):
+        """
+        Луч, перпендикулярный оси инструмента и проходящий через неё:
+          1) центрирование - касания с двух сторон движением поперёк оси (в плоскости, перпендикулярной лучу),
+             луч на axial_cross_mm выше конца по оси; середина - ось проходит через луч (точно для любого
+             осесимметричного тела: его тень на эту плоскость симметрична относительно оси);
+          2) касание кончиком вдоль оси - первым в луч входит конец оси при любой форме кончика.
+        Сверху - оба луча (и разница их высот), при наклоне вокруг луча - этот луч.
+        Глубина срабатывания (толщина луча) одинакова во всех ориентациях и уходит в длину TCP вдоль оси;
+        её можно задать поправкой axial_delta_mm.
+        """
+        u1, u2, n = self.u1, self.u2, self.n
+        C_hat = np.asarray(C_hat, float).copy()
+        a = R @ self.axis_f                                     # ось в базе, к кончику
+        a = a / np.linalg.norm(a)
+        rows, rhs = [], []
+        dc = self.axial_cross_mm
+
+        def M_tip(tip):
+            return make_M(R, tip - R @ t_hat)
+
+        def tip_of(M):
+            return M[:3, 3] + R @ t_hat
+
+        def beam_point(beam_u, dh):
+            return C_hat + n * dh + beam_u * self.side_off
+
+        def axial(P, inp, slow=True):
+            """касание кончиком вдоль оси; P - точка луча на оси (по оценке)"""
+            start = P - a * self.clear
+            return self._touch(M_tip(start), a, self.clear + self.search_range, (inp,), slow=slow)
+
+        def axial_row(hit, dh):
+            r = np.zeros(6); r[:3] = a @ R; r[3:] = -a
+            rows.append(r); rhs.append(a @ (n * dh) - a @ hit[:3, 3])
+
+        def cross(P, beam_u, inp, dh, est_half, dc=dc):
+            """центрирование поперёк оси; возвращает направление, поправку кончика поперёк оси, полуширину"""
+            b = np.cross(beam_u, a)
+            b /= np.linalg.norm(b)
+            sp = self.size_guess + self.clear
+            if est_half is not None:
+                sp = min(sp, est_half + self.approach_margin)
+            dd = 2 * sp + self.search_range
+            pts = []
+            for sgn in (+1, -1):
+                c0 = P + a * dc + b * (sgn * sp)
+                pts.append(self._touch(M_tip(c0), -sgn * b, dd, (inp,)))
+            m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
+            half = (b @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
+            r = np.zeros(6); r[:3] = b @ R; r[3:] = -b
+            rows.append(r); rhs.append(b @ (n * dh) - b @ m)
+            corr = b @ (tip_of(make_M(R, m)) - P)
+            return b, corr, half
+
+        vertical = math.sqrt(max(0.0, 1 - (a @ n) ** 2)) < 0.05
+        if vertical:
+            # грубо: высоты обоих лучей (быстрый поиск), затем центрирование и точные касания вдоль оси
+            P1 = beam_point(u1, 0.0)
+            h1 = axial(P1, self.input_beam1, slow=False)
+            C_hat += n * (n @ tip_of(h1) - n @ C_hat)
+            P1 = beam_point(u1, 0.0)
+            P2 = beam_point(u2, self.beam_dh)
+            h2 = axial(P2, self.input_beam2, slow=False)
+            self.beam_dh = float(n @ (tip_of(h2) - tip_of(h1)))
+            P2 = beam_point(u2, self.beam_dh)
+            b1, c1, half1 = cross(P1, u1, self.input_beam1, 0.0, self._axial_half)
+            b2, c2, half2 = cross(P2, u2, self.input_beam2, self.beam_dh, self._axial_half)
+            self._axial_half = max(half1, half2)
+            # точные касания вдоль оси: кончик на луче с учётом центрирования по обоим лучам
+            hp1 = axial(P1 + b1 * c1, self.input_beam1)
+            hp2 = axial(P2 + b2 * c2, self.input_beam2)
+            axial_row(hp1, 0.0)
+            self.beam_dh = float(n @ (hp2[:3, 3] - hp1[:3, 3]))
+            self.log("  %s: полуширина на %.1f мм от конца %.3f / %.3f мм, луч 2 выше луча 1 на %.3f мм"
+                     % (label, dc, half1, half2, self.beam_dh))
+        else:
+            # наклон вокруг луча, перпендикулярного оси
+            if abs(u1 @ a) <= abs(u2 @ a):
+                beam_u, inp, dh = u1, self.input_beam1, 0.0
+            else:
+                beam_u, inp, dh = u2, self.input_beam2, self.beam_dh
+            if abs(beam_u @ a) > 0.05:
+                raise LaserTcpError("режим 'axial': наклон должен быть вокруг одного из лучей (u1/u2)")
+            P = beam_point(beam_u, dh)
+            # в первом проходе положение кончика при наклоне известно грубо (ошибка TCP поворачивается вместе
+            # с инструментом) - поиск края с полного расстояния
+            if self._first_pass:
+                b, corr, half = cross(P, beam_u, inp, dh, None, max(dc, self.axial_cross_first_mm))
+            else:
+                b, corr, half = cross(P, beam_u, inp, dh, self._axial_half)
+            hp = axial(P + b * corr, inp)
+            axial_row(hp, dh)
+            self.log("  %s: полуширина %.3f мм, поправка центра поперёк оси %+.3f мм" % (label, half, corr))
+
+        cur = self.robot.get_flange()
+        up = cur.copy(); up[:3, 3] += n * (self.clear + self.size_guess)
+        self._move(up)
+        return np.array(rows), np.array(rhs)
+
     def _reorient(self, R_from, R_to, t_hat, C_hat):
         """смена ориентации над системой: подъём, поворот шагами вокруг оценки кончика"""
         n = self.n
@@ -826,7 +948,7 @@ class LaserTcpCalibrator:
     def _preview(self, t_hat, C_hat, R0):
         """подъезд над предполагаемый центр системы и подтверждение оператором"""
         n = self.n
-        wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+        wr = self._wr()
         target = np.asarray(C_hat, float) + n * (wr + self.preview_height)
         cur = self.robot.get_flange()
         R_cur = cur[:3, :3]
@@ -859,7 +981,7 @@ class LaserTcpCalibrator:
         u1, u2, n = self.u1, self.u2, self.n
         R = R0
         C_hat = np.asarray(C_hat, float).copy()
-        sz = self.size_guess if self.tip == "auto" else max(self.tool_radius, self.ball_radius)
+        sz = self.size_guess if self.tip in ("auto", "axial") else max(self.tool_radius, self.ball_radius)
 
         def flange_at(center, h_flange=None):
             M = make_M(R, center - R @ t_hat)
@@ -963,7 +1085,7 @@ class LaserTcpCalibrator:
         """
         n, u1, u2 = self.n, self.u1, self.u2
         t_hat = np.asarray(t_hat, float); C_hat = np.asarray(C_hat, float)
-        wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+        wr = self._wr()
         ext = max(self.coarse_span, wr / math.cos(math.radians(self.tilt_deg)) + self.clear, self.side_off) \
             + self.search_range + self.reach_extra_mm
         z_lo = -(self.coarse_depth + self.search_range + self.reach_extra_mm)
@@ -1044,15 +1166,28 @@ class LaserTcpCalibrator:
 
         n = self.n
         t_hat = np.asarray(t_hat, float)
-        wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+        wr = self._wr()
 
-        # варианты знаков наклонов: сначала заданный
+        # варианты наклонов: сначала заданный
         variants = [list(orientations)]
-        for s1 in (1, -1):
-            for s2 in (1, -1):
-                v = [(a, (d * (s1 if a == "u1" else s2) if a else d)) for a, d in orientations]
-                if v not in variants:
-                    variants.append(v)
+        tilts = [o for o in orientations if o[0]]
+        if self.tip == "axial" and len(tilts) >= 4:
+            # 4 стороны: меньший наклон и/или без одной из сторон (достаточно наклонов вокруг обоих лучей)
+            def scaled(k, drop=None):
+                return [(a, d * k if a else d) for i, (a, d) in enumerate(orientations) if i != drop]
+            drops = [i for i, o in enumerate(orientations) if o[0]
+                     and sum(1 for o2 in orientations if o2[0] == o[0]) > 1]
+            for k in self.reach_tilt_scales:
+                for drop in [None] + drops:
+                    v = scaled(k, drop)
+                    if v not in variants:
+                        variants.append(v)
+        else:
+            for s1 in (1, -1):
+                for s2 in (1, -1):
+                    v = [(a, (d * (s1 if a == "u1" else s2) if a else d)) for a, d in orientations]
+                    if v not in variants:
+                        variants.append(v)
 
         def head(C):
             """точка поворота (высоко над системой) и точка предпросмотра, обе с ориентацией R0"""
@@ -1062,14 +1197,16 @@ class LaserTcpCalibrator:
             M_hi[:3, 3] += n * self.reach_lift_mm
             return M_hi, M_pre
 
+        max_variants_fast = 6
+
         def calib_ok(C, q_start, stop_first, from_hi=True):
             """позы калибровки от точки над системой (M_hi -> M_pre -> ...) из конфигурации q_start"""
             M_hi, M_pre = head(C)
             first = None
-            for v in variants:
+            for iv, v in enumerate(variants if not stop_first else variants[:max_variants_fast]):
                 poses = ([(M_hi, "над системой (поворот)")] if from_hi else []) + [(M_pre, "над системой")] + \
                     self.plan_poses(t_hat, C, R0, v, None)
-                ok, probs, _ = chk.check_path(poses, q_start, stop_at_first=stop_first)
+                ok, probs, _ = chk.check_path(poses, q_start, stop_at_first=stop_first or iv > 0)
                 if ok:
                     return v, []
                 if first is None:
@@ -1259,18 +1396,27 @@ class LaserTcpCalibrator:
             n = -n                                               # n - вверх
         self.u1, self.u2, self.n = u1, u2, n
         self.axis_f = np.asarray(self.tool_axis, float) / np.linalg.norm(self.tool_axis)
-        if self.tip not in ("sphere", "flat", "auto"):
-            raise LaserTcpError("tip должен быть 'auto', 'sphere' или 'flat'")
+        if self.tip not in ("sphere", "flat", "auto", "axial"):
+            raise LaserTcpError("tip должен быть 'axial', 'auto', 'sphere' или 'flat'")
+        if self.tip == "axial" and not self.axis_probe:
+            raise LaserTcpError("режим 'axial' требует axis_probe: true (ось нужна до наклонов)")
         if orientations is None:
-            orientations = [(None, 0.0), ("u1", self.tilt_deg), ("u2", self.tilt_deg)]
+            if self.tip == "axial":
+                # наклоны с четырёх сторон: вокруг луча 1 и луча 2 в обе стороны
+                orientations = [(None, 0.0), ("u1", self.tilt_deg), ("u1", -self.tilt_deg),
+                                ("u2", self.tilt_deg), ("u2", -self.tilt_deg)]
+            else:
+                orientations = [(None, 0.0), ("u1", self.tilt_deg), ("u2", self.tilt_deg)]
 
         self.beam_dh = 0.0                                      # высота луча 2 над лучом 1 (измеряется)
         self.profile = []
+        self._axial_half = None
+        self._first_pass = True
         t_hat = np.asarray(tcp_guess_mm, float).copy()
         self.center_from_robot = center_mm is None
         if center_mm is None:
             M = self.robot.get_flange()
-            wr = {"flat": self.tool_radius, "auto": self.size_guess}.get(self.tip, self.ball_radius)
+            wr = self._wr()
             C_hat = M[:3, 3] + M[:3, :3] @ t_hat - n * (wr + self.preview_height)
             self.log("центр лучей по положению робота: %s мм (кончик сейчас на %.0f мм выше)"
                      % (np.round(C_hat, 1).tolist(), wr + self.preview_height))
@@ -1332,11 +1478,12 @@ class LaserTcpCalibrator:
             result = None
             for pas in range(self.passes):
                 self.log("проход %d: TCP %s мм, центр %s мм" % (pas + 1, np.round(t_hat, 3), np.round(C_hat, 3)))
+                self._first_pass = pas == 0
                 A, b = [], []
                 R_prev = self.robot.get_flange()[:3, :3]
                 for R, label in Rs:
                     self._reorient(R_prev, R, t_hat, C_hat)
-                    meas = self._measure_auto if self.tip == "auto" else self._measure_orientation
+                    meas = {"auto": self._measure_auto, "axial": self._measure_axial}.get(self.tip, self._measure_orientation)
                     # после измерения оси центр в плане и по высоте уже известен - грубый поиск не нужен
                     rows, rhs = meas(R, t_hat, C_hat, label, coarse=self.coarse and pas == 0 and not self.axis_probe)
                     A.append(rows); b.append(rhs)
@@ -1348,18 +1495,23 @@ class LaserTcpCalibrator:
                 x, *_ = np.linalg.lstsq(A, b, rcond=None)
                 res = A @ x - b
                 t_new, C_new = x[:3], x[3:6]
+                t_out = t_new + (self.axis_f * self.axial_delta_mm if self.tip == "axial" else 0.0)
                 result = {
-                    "tcp_mm": t_new.tolist(),
+                    "tcp_mm": t_out.tolist(),
                     "center_mm": C_new.tolist(),
                     "rms_mm": float(np.sqrt(np.mean(res ** 2))),
                     "residuals_mm": res.tolist(),
                     "change_mm": float(np.linalg.norm(t_new - t_hat)),
                 }
+                if self.tip == "axial":
+                    result["tool_axis"] = self.axis_f.tolist()
+                    result["axial_delta_mm"] = self.axial_delta_mm
+                    result["beam_dh_mm"] = self.beam_dh
                 if self.tip == "auto":
                     result["profile_mm"] = [list(p) for p in self.profile]
                     result["axis_tilt_deg"] = list(self.axis_tilt_deg)
                 self.log("  TCP %s мм (изменение %.3f мм), центр %s мм, СКО невязок %.4f мм"
-                         % (np.round(t_new, 3), result["change_mm"], np.round(C_new, 3), result["rms_mm"]))
+                         % (np.round(t_out, 3), result["change_mm"], np.round(C_new, 3), result["rms_mm"]))
                 t_hat, C_hat = t_new, C_new
                 if result["change_mm"] < 0.05:
                     break
