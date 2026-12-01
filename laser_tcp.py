@@ -263,6 +263,13 @@ class LaserTcpCalibrator:
                                            # луч должен попасть в тело при ошибке оценки в несколько мм)
         self.axial_exit_mm = 0.5           # центрирование: второй край ищется обратным ходом с места, где
                                            # инструмент прошёл луч насквозь и луч освободился, + столько, мм
+        self.log_file = "laser_tcp_log.txt"      # весь лог калибровки (с временем); None - не писать
+        self.debug_file = "laser_tcp_debug.json"  # все касания (поза фланца, суставы) и невязки по уравнениям
+        self.repeat_vertical_check = True  # "axial": в конце повторить измерение сверху - сдвинулась ли система
+        self._touches, self._row_labels = [], []
+        self._cur_label = ""
+        self.axial_side_off = 0.0          # все касания в центре системы (на пересечении лучей), мм от него
+        self.axial_center_inplane = True   # при наклоне центрироваться и по второму лучу (вдоль луча наклона)
         self.axial_delta_mm = 0.0          # поправка длины: на сколько кончик заходит в луч до срабатывания
                                            # (толщина луча); прибавляется к TCP вдоль оси
         self._axial_half = None
@@ -380,6 +387,23 @@ class LaserTcpCalibrator:
                                     % (timeout, dist, speed))
             self.robot.sleep(self.poll_s)
 
+    def _record_touch(self, M_hit, direction, inputs):
+        """для отладки: поза фланца и суставы в момент касания"""
+        R_cmd = getattr(self, "_R_cmd", None)
+        rec = {"label": self._cur_label, "inputs": list(inputs),
+               "direction": np.round(direction, 6).tolist(), "flange_mm": np.round(M_hit, 6).tolist(),
+               "latency_ms": round(self.last_latency_s * 1000, 1), "t_s": round(self.robot.now(), 3)}
+        if R_cmd is not None:
+            rec["rot_err_deg"] = round(math.degrees(np.linalg.norm(rot_log(M_hit[:3, :3] @ R_cmd.T))), 4)
+            if rec["rot_err_deg"] > 0.05:
+                self.log("    поворот фланца отличается от заданного на %.3f град" % rec["rot_err_deg"])
+        if hasattr(self.robot, "get_joints_deg"):
+            try:
+                rec["joints_deg"] = np.round(self.robot.get_joints_deg(), 5).tolist()
+            except Exception:
+                pass
+        self._touches.append(rec)
+
     def _pass_through(self, direction, dist, inputs):
         """
         Проход сквозь луч от текущего положения вдоль direction (не дальше dist): луч перекрывается телом
@@ -469,6 +493,7 @@ class LaserTcpCalibrator:
             M_hit = self._search(M_back, direction, self.backoff * 6, inputs, self.v_slow)
             if M_hit is None:
                 raise LaserTcpError("медленный поиск не нашёл луч")
+        self._record_touch(M_hit, direction, inputs)
         # отходим назад, чтобы следующий переезд начинался со свободным лучом
         M_away = M_hit.copy()
         M_away[:3, 3] -= direction * self.backoff * 2
@@ -874,6 +899,7 @@ class LaserTcpCalibrator:
         """
         u1, u2, n = self.u1, self.u2, self.n
         C_hat = np.asarray(C_hat, float).copy()
+        self._R_cmd = R
         a = R @ self.axis_f                                     # ось в базе, к кончику
         a = a / np.linalg.norm(a)
         rows, rhs = [], []
@@ -886,21 +912,30 @@ class LaserTcpCalibrator:
             return M[:3, 3] + R @ t_hat
 
         def beam_point(beam_u, dh):
-            return C_hat + n * dh + beam_u * self.side_off
+            return C_hat + n * dh + beam_u * self.axial_side_off
 
         def axial(P, inp, slow=True):
             """касание кончиком вдоль оси; P - точка луча на оси (по оценке)"""
+            self._cur_label = "%s: вдоль оси, луч %d" % (label, 1 if inp == self.input_beam1 else 2)
             start = P - a * self.clear
             return self._touch(M_tip(start), a, self.clear + self.search_range, (inp,), slow=slow)
 
         def axial_row(hit, dh):
-            r = np.zeros(6); r[:3] = a @ R; r[3:] = -a
+            self._row_labels.append(self._cur_label)
+            # поворот - фактический (по контроллеру в момент касания), а не заданный
+            r = np.zeros(6); r[:3] = a @ hit[:3, :3]; r[3:] = -a
             rows.append(r); rhs.append(a @ (n * dh) - a @ hit[:3, 3])
 
-        def cross(P, beam_u, inp, dh, est_half, dc=dc):
-            """центрирование поперёк оси; возвращает направление, поправку кончика поперёк оси, полуширину"""
-            b = np.cross(beam_u, a)
-            b /= np.linalg.norm(b)
+        def cross(P, beam_u, inp, dh, est_half, dc=dc, move=None):
+            """центрирование поперёк оси; возвращает направление, поправку кончика поперёк оси, полуширину.
+            move - направление движения (по умолчанию поперёк оси в плоскости, перпендикулярной лучу)"""
+            if move is None:
+                b = np.cross(beam_u, a)
+                self._cur_label = "%s: поперёк оси, луч %d" % (label, 1 if inp == self.input_beam1 else 2)
+            else:
+                b = np.asarray(move, float)
+                self._cur_label = "%s: вдоль луча наклона, луч %d" % (label, 1 if inp == self.input_beam1 else 2)
+            b = b / np.linalg.norm(b)
             sp = self.size_guess + self.clear
             if est_half is not None:
                 sp = min(sp, est_half + self.approach_margin)
@@ -921,7 +956,9 @@ class LaserTcpCalibrator:
                 pts.reverse()                                    # pts[0] - со стороны +b
             m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
             half = (b @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
-            r = np.zeros(6); r[:3] = b @ R; r[3:] = -b
+            R_act = pts[0][:3, :3]                               # фактический поворот (по контроллеру)
+            r = np.zeros(6); r[:3] = b @ R_act; r[3:] = -b
+            self._row_labels.append(self._cur_label)
             rows.append(r); rhs.append(b @ (n * dh) - b @ m)
             corr = b @ (tip_of(make_M(R, m)) - P)
             return b, corr, half
@@ -941,9 +978,9 @@ class LaserTcpCalibrator:
             b2, c2, half2 = cross(P2, u2, self.input_beam2, self.beam_dh, self._axial_half)
             self._axial_half = max(half1, half2)
             # точные касания вдоль оси: кончик на луче с учётом центрирования по обоим лучам
-            hp1 = axial(P1 + b1 * c1, self.input_beam1)
-            hp2 = axial(P2 + b2 * c2, self.input_beam2)
+            hp1 = axial(P1 + b1 * c1 + b2 * c2, self.input_beam1)
             axial_row(hp1, 0.0)
+            hp2 = axial(P2 + b1 * c1 + b2 * c2, self.input_beam2)
             self.beam_dh = float(n @ (hp2[:3, 3] - hp1[:3, 3]))
             self.log("  %s: полуширина на %.1f мм от конца %.3f / %.3f мм, луч 2 выше луча 1 на %.3f мм"
                      % (label, dc, half1, half2, self.beam_dh))
@@ -958,13 +995,21 @@ class LaserTcpCalibrator:
             P = beam_point(beam_u, dh)
             # в первом проходе положение кончика при наклоне известно грубо (ошибка TCP поворачивается вместе
             # с инструментом) - поиск края с полного расстояния
-            if self._first_pass:
-                b, corr, half = cross(P, beam_u, inp, dh, None, max(dc, self.axial_cross_first_mm))
-            else:
-                b, corr, half = cross(P, beam_u, inp, dh, self._axial_half)
-            hp = axial(P + b * corr, inp)
+            dc_t = max(dc, self.axial_cross_first_mm) if self._first_pass else dc
+            est = None if self._first_pass else self._axial_half
+            b, corr, half = cross(P, beam_u, inp, dh, est, dc_t)
+            corr_s, half_s = 0.0, float("nan")
+            if self.axial_center_inplane:
+                # второй луч лежит в плоскости наклона: касания с двух сторон движением вдоль луча наклона
+                # (перпендикулярно и оси, и плоскости наклона) - инструмент точно над пересечением лучей
+                inp_o = self.input_beam2 if inp == self.input_beam1 else self.input_beam1
+                dh_o = self.beam_dh if inp == self.input_beam1 else 0.0
+                est_o = None if est is None else est / max(abs(a @ n), 0.3)
+                _, corr_s, half_s = cross(P + b * corr, beam_u, inp_o, dh_o, est_o, dc_t, move=beam_u)
+            hp = axial(P + b * corr + beam_u * corr_s, inp)
             axial_row(hp, dh)
-            self.log("  %s: полуширина %.3f мм, поправка центра поперёк оси %+.3f мм" % (label, half, corr))
+            self.log("  %s: полуширина %.3f / %.3f мм, поправка поперёк оси %+.3f мм, вдоль луча наклона %+.3f мм"
+                     % (label, half, half_s, corr, corr_s))
 
         cur = self.robot.get_flange()
         up = cur.copy(); up[:3, 3] += n * (self.clear + self.size_guess)
@@ -1466,6 +1511,18 @@ class LaserTcpCalibrator:
             C_hat = np.asarray(center_mm, float).copy()
 
         old_tool = None
+        self._touches, self._row_labels = [], []
+        log_lines = []
+        log_orig = self.log
+
+        def log_tee(msg):
+            log_lines.append(time.strftime("%H:%M:%S ") + str(msg))
+            log_orig(msg)
+        self.log = log_tee
+        debug = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "tcp_guess_mm": list(map(float, tcp_guess_mm)),
+                 "params": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(self).items()
+                            if not k.startswith("_") and k not in ("confirm", "log")
+                            and isinstance(v, (int, float, str, bool, tuple, list, type(None)))}}
         if hasattr(self.robot, "get_tool"):
             old_tool = self.robot.get_tool()
         try:
@@ -1522,6 +1579,7 @@ class LaserTcpCalibrator:
                 self.log("проход %d: TCP %s мм, центр %s мм" % (pas + 1, np.round(t_hat, 3), np.round(C_hat, 3)))
                 self._first_pass = pas == 0
                 A, b = [], []
+                self._row_labels = []
                 R_prev = self.robot.get_flange()[:3, :3]
                 for R, label in Rs:
                     self._reorient(R_prev, R, t_hat, C_hat)
@@ -1554,11 +1612,32 @@ class LaserTcpCalibrator:
                     result["axis_tilt_deg"] = list(self.axis_tilt_deg)
                 self.log("  TCP %s мм (изменение %.3f мм), центр %s мм, СКО невязок %.4f мм"
                          % (np.round(t_out, 3), result["change_mm"], np.round(C_new, 3), result["rms_mm"]))
+                if len(self._row_labels) == len(res):
+                    result["residual_labels"] = list(self._row_labels)
+                    self.log("  невязки по уравнениям, мм:")
+                    for lb, rv in zip(self._row_labels, res):
+                        self.log("    %+8.3f  %s" % (rv, lb))
+                debug.setdefault("passes", []).append({
+                    "A": np.round(A, 9).tolist(), "b": np.round(b, 6).tolist(), "x": x.tolist(),
+                    "labels": list(self._row_labels), "residuals_mm": res.tolist()})
                 t_hat, C_hat = t_new, C_new
                 if result["change_mm"] < 0.05:
                     break
+            # контроль: ещё раз сверху - если невязки здесь большие, система сдвинулась за время калибровки
+            if self.tip == "axial" and self.repeat_vertical_check and result is not None:
+                R_v = Rs[0][0]
+                self._reorient(self.robot.get_flange()[:3, :3], R_v, t_hat, C_hat)
+                self._row_labels = []
+                rows_v, rhs_v = self._measure_axial(R_v, t_hat, C_hat, "контроль сверху")
+                x_f = np.concatenate([t_hat, C_hat])
+                res_v = rows_v @ x_f - rhs_v
+                result["repeat_vertical_residuals_mm"] = res_v.tolist()
+                self.log("контроль сверху в конце (сдвиг системы / повторяемость робота), мм:")
+                for lb, rv in zip(self._row_labels, res_v):
+                    self.log("    %+8.3f  %s" % (rv, lb))
             # вернуться в исходную ориентацию над системой
             self._reorient(self.robot.get_flange()[:3, :3], R0, t_hat, C_hat)
+            debug["result"] = result
             return result
         except Exception:
             try:
@@ -1569,3 +1648,16 @@ class LaserTcpCalibrator:
         finally:
             if old_tool is not None and hasattr(self.robot, "set_tool"):
                 self.robot.set_tool(old_tool)
+            self.log = log_orig
+            debug["touches"] = self._touches
+            debug["log"] = log_lines
+            try:
+                if self.log_file:
+                    with open(self.log_file, "w", encoding="utf-8") as f:
+                        f.write("\n".join(log_lines) + "\n")
+                if self.debug_file:
+                    import json
+                    with open(self.debug_file, "w", encoding="utf-8") as f:
+                        json.dump(debug, f, ensure_ascii=False, indent=1, default=str)
+            except Exception as e:
+                log_orig("не удалось записать лог/отладку: %s" % e)
