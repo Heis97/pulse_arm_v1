@@ -1497,6 +1497,7 @@ class PulseApp(QtWidgets.QWidget):
         "reach_tool_thin_len": 40.0,            # длина фрезы от кончика до корпуса, мм
         "reach_margin_mm": 20.0,                # запас между звеньями и шпинделем, мм
         "reach_floor_z_mm": None,               # высота стола в базе робота, мм (None - не проверять)
+        "dh_file": "dh_calib_result.json",      # уточнённые DH (dh_calib.py); если файла нет - модель контроллера
         "reach_change_config": True,            # при необходимости сменить конфигурацию (turn) по суставам
         "reach_lift_mm": 100.0,                 # подъём перед сменой конфигурации, мм
         "joint_speed_deg_s": 15.0,              # скорость поворота по суставам, град/с

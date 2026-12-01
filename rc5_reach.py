@@ -91,8 +91,10 @@ class Rc5Model:
         T = np.eye(4)
         out = [T]
         for i in range(6):
-            al, a, d = self.dh[i]
-            T = T @ _dh(q[i], al, a, d)
+            row = self.dh[i]
+            al, a, d = row[0], row[1], row[2]
+            off = row[3] if len(row) > 3 else 0.0       # смещение нуля сустава (уточнённые DH), рад
+            T = T @ _dh(q[i] + off, al, a, d)
             out.append(T)
         return out
 

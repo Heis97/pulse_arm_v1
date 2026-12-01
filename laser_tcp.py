@@ -180,8 +180,32 @@ class PulseRc5Iface:
         self.conv = best
         return best
 
+    # ---------- уточнённая модель робота (DH из dh_calib.py) ----------
+    def set_dh(self, table):
+        """
+        table - [(alpha, a мм, d мм, смещение нуля рад)] x6 или None. С таблицей поза фланца считается по углам
+        суставов через уточнённую модель, а заданные позы перед отправкой "предыскажаются": обратная задача
+        по уточнённой модели, затем поза по номинальной (её контроллер и выполнит) - робот встаёт туда,
+        куда нужно по уточнённой модели.
+        """
+        from rc5_reach import Rc5Model
+        self._m_dh = None
+        if not table:
+            return
+        self._m_dh = Rc5Model(dh=[tuple(map(float, r)) for r in table])
+        self._m_nom = Rc5Model()
+        q = np.radians(self.get_joints_deg())
+        self._m_nom.align(q, self._flange_controller())       # номинал = поза контроллера
+
+    def _flange_controller(self):
+        a = self._actual()
+        R = euler_to_rot(a[3], a[4], a[5], self.conv)
+        return make_M(R, np.array(a[:3]) * 1000.0)
+
     # положение фланца (при нулевом инструменте)
     def get_flange(self):
+        if getattr(self, "_m_dh", None) is not None:
+            return self._m_dh.frames(np.radians(self.get_joints_deg()))[6]
         a = self._actual()
         R = euler_to_rot(a[3], a[4], a[5], self.conv)
         return make_M(R, np.array(a[:3]) * 1000.0)
@@ -190,6 +214,15 @@ class PulseRc5Iface:
         """Ms - одна матрица или список (несколько точек подряд); движение начинается сразу"""
         if isinstance(Ms, np.ndarray):
             Ms = [Ms]
+        if getattr(self, "_m_dh", None) is not None:
+            q = np.radians(self.get_joints_deg())
+            Mc = []
+            for M in Ms:
+                q = self._m_dh.ik(M, q, iters=100, tol_mm=0.001, tol_rad=1e-6)
+                if q is None:
+                    raise LaserTcpError("уточнённая модель: нет решения обратной задачи для заданной позы")
+                Mc.append(self._m_nom.flange(q))
+            Ms = Mc
         self.api.motion.mode.set("hold")          # hold сбрасывает остаток прошлой траектории
         for M in Ms:
             rx, ry, rz = rot_to_euler(M[:3, :3], self.conv)
@@ -265,6 +298,8 @@ class LaserTcpCalibrator:
                                            # инструмент прошёл луч насквозь и луч освободился, + столько, мм
         self.log_file = "laser_tcp_log.txt"      # весь лог калибровки (с временем); None - не писать
         self.debug_file = "laser_tcp_debug.json"  # все касания (поза фланца, суставы) и невязки по уравнениям
+        self.dh_file = None                # таблица уточнённых DH (dh_calib_result.json из dh_calib.py): позы по
+                                           # углам суставов через неё; None или нет файла - позы контроллера
         self.runs_dir = "laser_tcp_runs"   # сюда копируется отладка каждого запуска (debug_ДАТА_ВРЕМЯ.json)
         self.repeat_vertical_check = True  # "axial": в конце повторить измерение сверху - сдвинулась ли система
         self._touches, self._row_labels = [], []
@@ -1502,14 +1537,6 @@ class LaserTcpCalibrator:
         self._first_pass = True
         t_hat = np.asarray(tcp_guess_mm, float).copy()
         self.center_from_robot = center_mm is None
-        if center_mm is None:
-            M = self.robot.get_flange()
-            wr = self._wr()
-            C_hat = M[:3, 3] + M[:3, :3] @ t_hat - n * (wr + self.preview_height)
-            self.log("центр лучей по положению робота: %s мм (кончик сейчас на %.0f мм выше)"
-                     % (np.round(C_hat, 1).tolist(), wr + self.preview_height))
-        else:
-            C_hat = np.asarray(center_mm, float).copy()
 
         old_tool = None
         self._touches, self._row_labels = [], []
@@ -1529,6 +1556,25 @@ class LaserTcpCalibrator:
         try:
             if hasattr(self.robot, "detect_convention") and getattr(self.robot, "conv", None) is None:
                 self.log("правило углов контроллера: " + self.robot.detect_convention())
+            if self.dh_file and hasattr(self.robot, "set_dh"):
+                import os
+                if os.path.exists(self.dh_file):
+                    import json as _json
+                    tab = _json.load(open(self.dh_file, encoding="utf-8"))["table_alpha_a_d_offset_mm"]
+                    self.robot.set_dh(tab)
+                    self.log("модель робота: уточнённые DH из %s (позы по углам суставов)" % self.dh_file)
+                    debug["dh_table"] = tab
+                else:
+                    self.log("модель робота: контроллер (файл %s не найден)" % self.dh_file)
+            # центр лучей - после выбора модели и правила углов (поза фланца в той же модели)
+            if center_mm is None:
+                M = self.robot.get_flange()
+                wr = self._wr()
+                C_hat = M[:3, 3] + M[:3, :3] @ t_hat - n * (wr + self.preview_height)
+                self.log("центр лучей по положению робота: %s мм (кончик сейчас на %.0f мм выше)"
+                         % (np.round(C_hat, 1).tolist(), wr + self.preview_height))
+            else:
+                C_hat = np.asarray(center_mm, float).copy()
             if hasattr(self.robot, "set_tool"):
                 self.robot.set_tool([0, 0, 0, 0, 0, 0])
 
