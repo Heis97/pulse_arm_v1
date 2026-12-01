@@ -261,6 +261,8 @@ class LaserTcpCalibrator:
         self.axial_cross_mm = 1.5          # на каком расстоянии от конца по оси луч режет инструмент при центрировании
         self.axial_cross_first_mm = 6.0    # то же при наклонах в первом проходе (TCP ещё известен грубо:
                                            # луч должен попасть в тело при ошибке оценки в несколько мм)
+        self.axial_exit_mm = 0.5           # центрирование: второй край ищется обратным ходом с места, где
+                                           # инструмент прошёл луч насквозь и луч освободился, + столько, мм
         self.axial_delta_mm = 0.0          # поправка длины: на сколько кончик заходит в луч до срабатывания
                                            # (толщина луча); прибавляется к TCP вдоль оси
         self._axial_half = None
@@ -376,6 +378,36 @@ class LaserTcpCalibrator:
                 raise LaserTcpError("поиск луча: превышено время (%.0f с на %.1f мм при %.2f мм/с) - "
                                     "робот едет медленнее заданного? проверьте ограничение скорости на контроллере"
                                     % (timeout, dist, speed))
+            self.robot.sleep(self.poll_s)
+
+    def _pass_through(self, direction, dist, inputs):
+        """
+        Проход сквозь луч от текущего положения вдоль direction (не дальше dist): луч перекрывается телом
+        и снова освобождается. Возвращает положение фланца в момент освобождения (или None).
+        """
+        direction = np.asarray(direction, float)
+        direction = direction / np.linalg.norm(direction)
+        M_from = self.robot.get_flange()
+        M_to = M_from.copy()
+        M_to[:3, 3] = M_from[:3, 3] + direction * dist
+        self.robot.move_linear(M_to, self.v_fast)
+        t0 = self.robot.now()
+        timeout = dist / self.v_fast * 3.0 + 15.0
+        seen = False
+        while True:
+            b = self._blocked(inputs)
+            if b:
+                seen = True
+            elif seen:
+                M_free = self.robot.get_flange()
+                self.robot.stop()
+                self._wait_done()
+                return M_free
+            if self.robot.is_done():
+                return None
+            if self.robot.now() - t0 > timeout:
+                self.robot.stop()
+                raise LaserTcpError("проход сквозь луч: превышено время")
             self.robot.sleep(self.poll_s)
 
     def _touch(self, M_start, direction, dist, inputs, slow=True):
@@ -873,10 +905,20 @@ class LaserTcpCalibrator:
             if est_half is not None:
                 sp = min(sp, est_half + self.approach_margin)
             dd = 2 * sp + self.search_range
-            pts = []
-            for sgn in (+1, -1):
-                c0 = P + a * dc + b * (sgn * sp)
-                pts.append(self._touch(M_tip(c0), -sgn * b, dd, (inp,)))
+            # первый край - с верхней стороны (движение сверху вниз), второй - обратным ходом: инструмент
+            # проходит луч насквозь, с места освобождения луча + axial_exit_mm ищется край снизу вверх.
+            # Так инструмент не уходит глубоко вниз со стороны наклона и не задевает систему.
+            s0 = 1.0 if b @ n >= 0 else -1.0
+            d = -s0 * b                                          # первое движение: вниз (или горизонтально)
+            pts = [self._touch(M_tip(P + a * dc + b * (s0 * sp)), d, dd, (inp,))]
+            M_free = self._pass_through(d, dd, (inp,))
+            if M_free is None:
+                raise LaserTcpError("центрирование: инструмент не прошёл луч насквозь за %.1f мм" % dd)
+            M2 = M_free.copy()
+            M2[:3, 3] += d * self.axial_exit_mm
+            pts.append(self._touch(M2, -d, self.axial_exit_mm + 2 * self.backoff + self.search_range, (inp,)))
+            if s0 < 0:
+                pts.reverse()                                    # pts[0] - со стороны +b
             m = (pts[0][:3, 3] + pts[1][:3, 3]) / 2
             half = (b @ (pts[0][:3, 3] - pts[1][:3, 3])) / 2
             r = np.zeros(6); r[:3] = b @ R; r[3:] = -b
