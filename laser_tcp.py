@@ -132,7 +132,7 @@ class PulseRc5Iface:
         self.arm = arm
         self.api = arm.robot_v36b
         self.conv = conv          # None - определить по роботу (detect_convention)
-        self.accel = 0.1          # м/с^2
+        self.accel = 0.2          # м/с^2 (меньше времени на разгон и торможение)
 
     # время (в симуляторе подменяется)
     def now(self):
@@ -301,6 +301,7 @@ class LaserTcpCalibrator:
         self.dh_file = None                # таблица уточнённых DH (dh_calib_result.json из dh_calib.py): позы по
                                            # углам суставов через неё; None или нет файла - позы контроллера
         self.runs_dir = "laser_tcp_runs"   # сюда копируется отладка каждого запуска (debug_ДАТА_ВРЕМЯ.json)
+        self.retreat_after_touch = False   # "axial": не отходить после касания (следующий переезд сразу по прямой)
         self.repeat_vertical_check = True  # "axial": в конце повторить измерение сверху - сдвинулась ли система
         self._touches, self._row_labels = [], []
         self._cur_label = ""
@@ -530,6 +531,8 @@ class LaserTcpCalibrator:
             if M_hit is None:
                 raise LaserTcpError("медленный поиск не нашёл луч")
         self._record_touch(M_hit, direction, inputs)
+        if self.tip == "axial" and not self.retreat_after_touch:
+            return M_hit                    # следующий переезд - по прямой, луч пересекать можно
         # отходим назад, чтобы следующий переезд начинался со свободным лучом
         M_away = M_hit.copy()
         M_away[:3, 3] -= direction * self.backoff * 2

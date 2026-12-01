@@ -1476,6 +1476,8 @@ class PulseApp(QtWidgets.QWidget):
         "axial_cross_first_mm": 6.0,            # "axial": то же при наклонах в первом проходе (TCP известен грубо)
         "axial_side_off": 0.0,                  # "axial": касания в центре системы (на пересечении лучей)
         "axial_center_inplane": True,           # "axial": при наклоне центрироваться и по второму лучу
+        "retreat_after_touch": False,           # "axial": без отхода после каждого касания (быстрее)
+        "repeat_vertical_check": False,         # "axial": контрольный замер сверху в конце (+1.5 мин)
         "axial_exit_mm": 0.5,                   # "axial": второй край - обратным ходом от выхода из луча + столько, мм
         "axial_delta_mm": 0.0,                  # "axial": поправка длины TCP вдоль оси (толщина луча), мм
         "axis_heights": [15.0, 40.0],           # высоты касаний над кончиком для оси (меньше вылета), мм
@@ -1532,7 +1534,13 @@ class PulseApp(QtWidgets.QWidget):
             return
         try:
             with open(self.LASER_TCP_CONFIG, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
+                cfg_file = json.load(f)
+            # параметров, которых нет в файле (появились в новых версиях), - значения по умолчанию
+            cfg = dict(self.LASER_TCP_DEFAULT)
+            cfg.update(cfg_file)
+            missing = [k for k in self.LASER_TCP_DEFAULT if k not in cfg_file]
+            if missing:
+                print("TCP лазером: нет в " + self.LASER_TCP_CONFIG + ", взяты по умолчанию: " + ", ".join(missing))
         except FileNotFoundError:
             with open(self.LASER_TCP_CONFIG, "w", encoding="utf-8") as f:
                 json.dump(self.LASER_TCP_DEFAULT, f, ensure_ascii=False, indent=2)

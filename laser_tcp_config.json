@@ -43,7 +43,7 @@
   "coarse_span": 10.0,
   "search_range": 6.0,
   "backoff": 1.0,
-  "v_move": 20.0,
+  "v_move": 30.0,
   "v_fast": 10.0,
   "v_slow": 3.0,
   "passes": 1,
@@ -68,5 +68,9 @@
   "stop_after_axis": false,
   "axial_cross_mm": 1.5,
   "axial_cross_first_mm": 6.0,
-  "axial_delta_mm": 0.0
+  "axial_delta_mm": 0.2,
+  "dh_file": "dh_calib_result.json",
+  "retreat_after_touch": false,
+  "repeat_vertical_check": false,
+  "reorient_step_deg": 10.0
 }
