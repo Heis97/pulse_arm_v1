@@ -94,6 +94,21 @@ def rot_to_euler(R, conv):
     return rx, ry, rz
 
 
+def tool_rotation_from_axis(axis, x_hint=(1.0, 0.0, 0.0)):
+    """
+    Поворот инструмента во фланце: ось Z - ось инструмента (от фланца к кончику). Инструмент симметричен,
+    поворот вокруг оси свободен: X - проекция x_hint (по умолчанию X фланца) на плоскость, перпендикулярную оси.
+    """
+    z = np.asarray(axis, float)
+    z = z / np.linalg.norm(z)
+    x = np.asarray(x_hint, float) - z * (z @ np.asarray(x_hint, float))
+    if np.linalg.norm(x) < 1e-6:
+        x = np.array([0.0, 1.0, 0.0]) - z * z[1]
+    x = x / np.linalg.norm(x)
+    y = np.cross(z, x)
+    return np.column_stack([x, y, z])
+
+
 def axis_angle(axis, ang_rad):
     a = np.asarray(axis, float)
     a = a / np.linalg.norm(a)
@@ -1655,6 +1670,14 @@ class LaserTcpCalibrator:
                 }
                 if self.tip == "axial":
                     result["tool_axis"] = self.axis_f.tolist()
+                    # углы инструмента: контроллер (правило углов, определённое по роботу) и основное ПО
+                    # (RobotFrame RC5: R = Rx(A)*Ry(B)*Rz(C), мм и радианы)
+                    Rt = tool_rotation_from_axis(self.axis_f)
+                    conv = getattr(self.robot, "conv", None) or "zyx"
+                    result["tool_rot_controller_rad"] = list(rot_to_euler(Rt, conv))
+                    result["tool_rot_controller_conv"] = conv
+                    a_, b_, c_ = rot_to_euler(Rt, "xyz")
+                    result["tool_scanner"] = "%.3f; %.3f; %.3f; %.5f; %.5f; %.5f" % (t_out[0], t_out[1], t_out[2], a_, b_, c_)
                     result["axial_delta_mm"] = self.axial_delta_mm
                     result["beam_dh_mm"] = self.beam_dh
                 if self.tip == "auto":
@@ -1662,6 +1685,11 @@ class LaserTcpCalibrator:
                     result["axis_tilt_deg"] = list(self.axis_tilt_deg)
                 self.log("  TCP %s мм (изменение %.3f мм), центр %s мм, СКО невязок %.4f мм"
                          % (np.round(t_out, 3), result["change_mm"], np.round(C_new, 3), result["rms_mm"]))
+                if "tool_scanner" in result:
+                    self.log("  инструмент для контроллера: TCP %s мм, углы (%s) %s рад"
+                             % (np.round(t_out, 3).tolist(), result["tool_rot_controller_conv"],
+                                np.round(result["tool_rot_controller_rad"], 5).tolist()))
+                    self.log("  инструмент для основного ПО (x; y; z; A; B; C): " + result["tool_scanner"])
                 if len(self._row_labels) == len(res):
                     result["residual_labels"] = list(self._row_labels)
                     self.log("  невязки по уравнениям, мм:")

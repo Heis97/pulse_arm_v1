@@ -1592,10 +1592,17 @@ class PulseApp(QtWidgets.QWidget):
                       % (t[0], t[1], t[2], [round(v, 3) for v in res["center_mm"]], res["rms_mm"]))
                 # как "Расч. точку TCP": ориентация - от выбранного инструмента; сохранить - "Сохранить инструмент"
                 rot = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}
-                try:
-                    rot = self.settins_pulse.tools[self.combo_tools.currentText()]['tcp']['rotation']
-                except Exception:
-                    pass
+                if res.get("tool_rot_controller_rad"):
+                    # ориентация по измеренной оси: Z инструмента - ось, углы в правиле контроллера
+                    r_ = res["tool_rot_controller_rad"]
+                    rot = {"roll": r_[0], "pitch": r_[1], "yaw": r_[2]}
+                    print("TCP лазером: ориентация по оси инструмента, углы %s рад; для основного ПО: %s"
+                          % ([round(v, 5) for v in r_], res.get("tool_scanner")))
+                else:
+                    try:
+                        rot = self.settins_pulse.tools[self.combo_tools.currentText()]['tcp']['rotation']
+                    except Exception:
+                        pass
                 self.current_tool = tool_info(position([t[0] / 1000.0, t[1] / 1000.0, t[2] / 1000.0],
                                                        [rot['roll'], rot['pitch'], rot['yaw']]))
                 print("TCP лазером: записан в текущий инструмент (сохранить - кнопка 'Сохранить инструмент')")
