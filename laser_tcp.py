@@ -265,6 +265,7 @@ class LaserTcpCalibrator:
                                            # инструмент прошёл луч насквозь и луч освободился, + столько, мм
         self.log_file = "laser_tcp_log.txt"      # весь лог калибровки (с временем); None - не писать
         self.debug_file = "laser_tcp_debug.json"  # все касания (поза фланца, суставы) и невязки по уравнениям
+        self.runs_dir = "laser_tcp_runs"   # сюда копируется отладка каждого запуска (debug_ДАТА_ВРЕМЯ.json)
         self.repeat_vertical_check = True  # "axial": в конце повторить измерение сверху - сдвинулась ли система
         self._touches, self._row_labels = [], []
         self._cur_label = ""
@@ -1659,5 +1660,13 @@ class LaserTcpCalibrator:
                     import json
                     with open(self.debug_file, "w", encoding="utf-8") as f:
                         json.dump(debug, f, ensure_ascii=False, indent=1, default=str)
+                    # копия каждого запуска с датой и временем (для подбора DH по многим запускам)
+                    if self.runs_dir and debug.get("touches"):
+                        import os
+                        os.makedirs(self.runs_dir, exist_ok=True)
+                        fn = os.path.join(self.runs_dir, "debug_%s.json" % time.strftime("%Y%m%d_%H%M%S"))
+                        with open(fn, "w", encoding="utf-8") as f:
+                            json.dump(debug, f, ensure_ascii=False, indent=1, default=str)
+                        log_orig("отладка запуска сохранена: %s" % fn)
             except Exception as e:
                 log_orig("не удалось записать лог/отладку: %s" % e)
