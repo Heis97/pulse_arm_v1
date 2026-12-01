@@ -21,7 +21,7 @@
   "coarse_tilted": false,
   "tool_radius": 1.5,
   "ball_radius": 1.0,
-  "tilt_deg": 45.0,
+  "tilt_deg": 30.0,
   "input_beam1": 0,
   "input_beam2": 1,
   "blocked_level": true,
