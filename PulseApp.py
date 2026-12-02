@@ -408,8 +408,12 @@ class RemoteControlThread(QtCore.QThread):
             print(f"Ошибка при приёме: {e}")
            
 
+    print_poses = False   # печатать каждую позу слежения (100 раз/с: тормозит терминал и сам приём)
+
     def process_command(self,data_str:str):
-        print(data_str)
+        is_pose = "pose" in data_str
+        if self.print_poses or not is_pose:
+            print(data_str)
         if len(data_str)>1:
             data = data_str.strip()
             data_in =data.split(" ")
@@ -458,12 +462,10 @@ class RemoteControlThread(QtCore.QThread):
                     self.command_signal.emit("eee")
             if len(data_in)>1:
                 #print("data add")
-                print(data)
                 data_pose = data.replace("  "," ")
                 data_pose = data_pose.replace("  "," ")
                 data_pose = data_pose.replace(", ",",")
                 data_pose = data_pose.replace(" ,",",")
-                print("data_pose",data_pose)
                 #print(len(data_pose.split(" ")))
                 if len(data_pose.split(" "))<2:
                     return
@@ -474,7 +476,13 @@ class RemoteControlThread(QtCore.QThread):
                 #print("ose" in liter,liter)
                 #print(len_q)
                 if "ose" in liter and len_q==6:
-                    print("data_pose",data_pose)
+                    if self.print_poses:
+                        print("data_pose",data_pose)
+                    # лог слежения: момент приёма цели (до передачи через GUI-поток)
+                    try:
+                        self.pulse_arm.servo_log_rx(data_pose)
+                    except Exception:
+                        pass
                     self.servo_signal.emit(data_pose)
                 elif "direct" in liter and len_q==1:
                     # жёсткое слежение: "direct 1" - уставка servoj сразу цель (без сглаживания), "direct 0" - обычное
@@ -1909,7 +1917,7 @@ class PulseApp(QtWidgets.QWidget):
         self.servo_target_signal.emit(p_str)
 
     def set_servo_target_pos_str(self,p_str):
-        print("emit",p_str)
+        #print("emit",p_str)
         self.servo_target_signal.emit(p_str)
 
     def real_time_control_on(self):

@@ -94,6 +94,10 @@ class PulseRobotExt(object):
         self.servo_direct = False
         self.servo_direct_smoother = JointSmoother(v_max=180.0, a_max=3000.0)   # град/с, град/с^2
         self._servo_q_last = None
+        # лог слежения (servo_logs/*.csv, разбор - servo_lag.py): на каждом такте цель, уставка, факт
+        self.servo_log_enabled = True
+        self.servo_log_dir = "servo_logs"
+        self._servo_log, self._servo_log_rx = [], []
         self.servo_queue_depth = 6   # точек в очереди контроллера (по CYCLE_TIME_S): задержка ~12 мс и запас на паузы цикла
         self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
         if self.controller_v3 is RobotType.pulse_v3:   
@@ -574,10 +578,52 @@ class PulseRobotExt(object):
         self.servo_speed = min(max(float(speed), 0.01), 1.0)
         print("servo speed", self.servo_speed)
 
+    # ---------- лог слежения ----------
+    def servo_log_rx(self, pose_str):
+        """момент приёма цели по TCP (вызывается из потока приёма)"""
+        if self.servo_log_enabled and self.servo_running:
+            self._servo_log_rx.append((time.perf_counter(), pose_str))
+
+    def servo_log_dump(self, why=""):
+        """записать накопленный лог в servo_logs/servo_<время>_<режим>.csv и начать новый"""
+        rows, rx = self._servo_log, self._servo_log_rx
+        self._servo_log, self._servo_log_rx = [], []
+        if len(rows) < 100:
+            return
+        # запись - в отдельном потоке: файл на 100 тыс. строк пишется ~0.5 с, цикл servo ждать не должен
+        Thread(target=self._servo_log_write, args=(rows, rx, why), daemon=True).start()
+
+    def _servo_log_write(self, rows, rx, why):
+        try:
+            import os
+            os.makedirs(self.servo_log_dir, exist_ok=True)
+            n_dir = sum(1 for r in rows if r[1])
+            mode = "hard" if n_dir > 0.9 * len(rows) else ("soft" if n_dir < 0.1 * len(rows) else "mixed")
+            name = os.path.join(self.servo_log_dir, "servo_%s_%s.csv" % (time.strftime("%Y%m%d_%H%M%S"), mode))
+            t0 = rows[0][0]
+            with open(name, "w", encoding="utf-8") as f:
+                f.write("kind,t_s,direct,speed,queued,sent,"
+                        + ",".join("tgt%d" % i for i in range(1, 7)) + ","
+                        + ",".join("set%d" % i for i in range(1, 7)) + ","
+                        + ",".join("act%d" % i for i in range(1, 7)) + "\n")
+                for t, d, sp, qd, ns, tg, sq, ac in rows:
+                    f.write("h,%.6f,%d,%.3f,%d,%d,%s,%s,%s\n" % (
+                        t - t0, d, sp, qd, ns,
+                        ",".join("%.5f" % float(v) for v in tg),
+                        ",".join("%.5f" % float(v) for v in sq),
+                        ",".join("%.5f" % float(v) for v in ac)))
+                for t, ps in rx:
+                    f.write("rx,%.6f,,,,,%s%s\n" % (t - t0, ps, ",," * 6))
+            print("лог слежения записан: %s (%d тактов, %.1f с, %s)%s"
+                  % (name, len(rows), rows[-1][0] - t0, mode, (" - " + why) if why else ""))
+        except Exception as e:
+            print("не удалось записать лог слежения:", e)
+
     def set_servo_direct(self, on: bool):
         """жёсткое слежение: сглаживатель с предельными для робота скоростью и ускорением, без servo_speed"""
         on = bool(on)
         if on != self.servo_direct:
+            self.servo_log_dump("смена режима")       # один файл - один режим
             # новый сглаживатель продолжает с текущей уставки и скорости - без рывка при переключении
             src, dst = ((self.servo_smoother, self.servo_direct_smoother) if on
                         else (self.servo_direct_smoother, self.servo_smoother))
@@ -601,11 +647,13 @@ class PulseRobotExt(object):
             st = self.robot_v36b.motion.realtime.get_motion_queue_status()
             self._servo_sent = st.received_count if st is not None else 0
             self._servo_stats = [time.perf_counter(), 0, 0, 0]   # начало, точек, вызовов, опустошений очереди
+            self._servo_log, self._servo_log_rx = [], []
             self.servo_running = True
 
     def stop_servo_control(self):
         if self.controller_v3 is RobotType.pulse_v36b:
             self.servo_running = False
+            self.servo_log_dump("servo выключен")
             #self.robot_v36b.motion.realtime.stopj()
             #self.robot_v36b.motion.mode.set("hold") 
 
@@ -628,6 +676,7 @@ class PulseRobotExt(object):
         st = self.robot_v36b.motion.realtime.get_motion_queue_status()
         if st is None:
             return
+        t_log = time.perf_counter()
         cap = 16
         in_flight = (self._servo_sent - st.received_count) % 256        # отправлено, но ещё не принято
         queued = (cap - st.available_slots) + in_flight
@@ -647,6 +696,12 @@ class PulseRobotExt(object):
             self.robot_v36b.motion.realtime.servoj(q, time=CYCLE_TIME_S, units='deg')
             self._servo_sent = (self._servo_sent + 1) % 256
             stats[1] += 1
+        if self.servo_log_enabled and target_pos is not None and self._servo_q_last is not None:
+            # цель, последняя отправленная уставка, фактические углы (cur_angles обновлены перед вызовом)
+            self._servo_log.append((t_log, int(self.servo_direct), float(self.servo_speed), int(queued), int(max(0, n)),
+                                    tuple(target_pos), self._servo_q_last, tuple(self.cur_angles)))
+            if len(self._servo_log) >= 120000:                    # ~2 мин - пишем кусок, чтобы не копить
+                self.servo_log_dump("2 минуты")
         dt = time.perf_counter() - stats[0]
         if self.servo_direct and dt > 5.0 and target_pos is not None and self._servo_q_last is not None:
             lag = max(abs(float(t) - p) for t, p in zip(target_pos, self._servo_q_last))
