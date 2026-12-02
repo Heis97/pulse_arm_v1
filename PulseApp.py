@@ -321,10 +321,14 @@ class RemoteControlThread(QtCore.QThread):
     prog_signal = QtCore.pyqtSignal(str) 
     command_signal = QtCore.pyqtSignal(str) 
     servo_signal = QtCore.pyqtSignal(str) 
+    @property
+    def pulse_arm(self):
+        # всегда текущий робот приложения: "Подключиться" создаёт новый PulseRobotExt, а поток мог быть запущен раньше
+        return self.pulse_app.pulse_robot
+
     def __init__(self,pulse_app:"PulseApp"):
         QtCore.QThread.__init__(self)  
         
-        self.pulse_arm = pulse_app.pulse_robot
         self.pulse_app = pulse_app
         self.timeDelt = 0.001
         self.workmode = 0
@@ -379,16 +383,26 @@ class RemoteControlThread(QtCore.QThread):
                 #print("Соединение закрыто клиентом")
                 
             # Обработка полученных данных
-            data_str = data.decode().strip()
-            if data_str:
-                # Ваша логика обработки команд
-                # за один recv могут прийти несколько команд (например, pose и speed подряд) - по строкам
-                for line in data_str.split("\n"):
-                    line = line.strip()
-                    if line:
-                        self.process_command(line)
+            # TCP - поток: за один recv может прийти несколько команд, а последняя - не целиком
+            # (например "dir" + "ect 1" в следующем recv; кусок "dir" иначе понимался как "d" - servo on).
+            # Копим байты и разбираем только полные строки.
+            self._rx_buf = getattr(self, "_rx_buf", b"") + data
+            *lines, self._rx_buf = self._rx_buf.split(b"\n")
+            if len(self._rx_buf) > 65536:
+                self._rx_buf = b""
+            for line in lines:
+                line = line.decode(errors="replace").strip()
+                if line:
+                    self.process_command(line)
         except socket.timeout:
-            # Ничего не пришло – просто продолжаем цикл
+            # Ничего не пришло. Хвост без "\n" за целый цикл так и не дополнился - команда без перевода строки
+            # (старые клиенты): выполняем как есть
+            rest = getattr(self, "_rx_buf", b"")
+            if rest:
+                self._rx_buf = b""
+                line = rest.decode(errors="replace").strip()
+                if line:
+                    self.process_command(line)
             return
         except Exception as e:
             print(f"Ошибка при приёме: {e}")
