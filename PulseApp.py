@@ -462,6 +462,12 @@ class RemoteControlThread(QtCore.QThread):
                 if "ose" in liter and len_q==6:
                     print("data_pose",data_pose)
                     self.servo_signal.emit(data_pose)
+                elif "direct" in liter and len_q==1:
+                    # жёсткое слежение: "direct 1" - уставка servoj сразу цель (без сглаживания), "direct 0" - обычное
+                    try:
+                        self.pulse_arm.set_servo_direct(float(data_pose) > 0.5)
+                    except ValueError:
+                        print("bad direct", data_pose)
                 elif "speed" in liter and len_q==1:
                     # скорость реакции в режиме servoj: "speed 0.3" - доля от максимальной (0..1)
                     try:

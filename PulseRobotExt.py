@@ -89,6 +89,9 @@ class PulseRobotExt(object):
         # плавное ведение уставки в режиме servoj: скорость и ускорение суставов при servo_speed = 1
         # уставку уже сглаживает основное ПО (CartesianServo): здесь - только ограничитель на случай рывков
         self.servo_smoother = JointSmoother(v_max=150.0, a_max=600.0)   # град/с, град/с^2
+        self.servo_direct = False    # жёсткое слежение: уставка = цель (без сглаживателя), только ограничение шага
+        self.servo_direct_vmax = 300.0   # град/с: предельный шаг сустава за точку в жёстком режиме (защита от скачков)
+        self._servo_q_last = None
         self.servo_queue_depth = 6   # точек в очереди контроллера (по CYCLE_TIME_S): задержка ~12 мс и запас на паузы цикла
         self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
         if self.controller_v3 is RobotType.pulse_v3:   
@@ -569,10 +572,18 @@ class PulseRobotExt(object):
         self.servo_speed = min(max(float(speed), 0.01), 1.0)
         print("servo speed", self.servo_speed)
 
+    def set_servo_direct(self, on: bool):
+        """жёсткое слежение: точки servoj - сразу цель (шаг сустава ограничен servo_direct_vmax), без JointSmoother"""
+        self.servo_direct = bool(on)
+        if not self.servo_direct and self._servo_q_last is not None:
+            self.servo_smoother.reset(self._servo_q_last)      # сглаживатель продолжает с текущей уставки
+        print("servo direct", self.servo_direct)
+
     def start_servo_control(self):
         if self.controller_v3 is RobotType.pulse_v36b:
             # уставка начинает движение из текущего положения робота
             self.servo_smoother.reset(self.get_pose().angles)
+            self._servo_q_last = tuple(self.servo_smoother.q)
             self.robot_v36b.motion.realtime.set_servoj_params(gain=1600.0, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
             st = self.robot_v36b.motion.realtime.get_motion_queue_status()
@@ -614,9 +625,18 @@ class PulseRobotExt(object):
         if queued <= 0:
             stats[3] += 1                                               # очередь пуста - робот ждал точек
         for _ in range(max(0, n)):
-            q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
+            if self.servo_direct and target_pos is not None and self._servo_q_last is not None \
+                    and len(target_pos) == len(self._servo_q_last):
+                # жёстко: сразу к цели, только шаг сустава не больше servo_direct_vmax * dt
+                m = self.servo_direct_vmax * CYCLE_TIME_S
+                q = tuple(p + max(-m, min(m, float(t) - p)) for p, t in zip(self._servo_q_last, target_pos))
+                self.servo_smoother.q = list(q)
+                self.servo_smoother.v = [0.0] * len(q)
+            else:
+                q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
             if q is None:
                 break
+            self._servo_q_last = tuple(q)
             self.robot_v36b.motion.realtime.servoj(q, time=CYCLE_TIME_S, units='deg')
             self._servo_sent = (self._servo_sent + 1) % 256
             stats[1] += 1
