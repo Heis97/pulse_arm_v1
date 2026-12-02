@@ -8,6 +8,7 @@ from threading import Thread
 from API38.rc_api import *
 from enum import Enum
 import datetime
+import time
 from  api.robot_api_rc5v15.API.rc_api import *
 from servo_smoother import JointSmoother
 
@@ -86,7 +87,9 @@ class PulseRobotExt(object):
     def __init__(self,controller_v3:RobotType = RobotType.pulse_v3) -> None:
         self.controller_v3 = controller_v3
         # плавное ведение уставки в режиме servoj: скорость и ускорение суставов при servo_speed = 1
-        self.servo_smoother = JointSmoother(v_max=60.0, a_max=120.0)   # град/с, град/с^2
+        # уставку уже сглаживает основное ПО (CartesianServo): здесь - только ограничитель на случай рывков
+        self.servo_smoother = JointSmoother(v_max=150.0, a_max=600.0)   # град/с, град/с^2
+        self.servo_queue_depth = 6   # точек в очереди контроллера (по CYCLE_TIME_S): задержка ~12 мс и запас на паузы цикла
         self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
         if self.controller_v3 is RobotType.pulse_v3:   
             print("connect v3")    
@@ -572,6 +575,9 @@ class PulseRobotExt(object):
             self.servo_smoother.reset(self.get_pose().angles)
             self.robot_v36b.motion.realtime.set_servoj_params(gain=800.0, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
+            st = self.robot_v36b.motion.realtime.get_motion_queue_status()
+            self._servo_sent = st.received_count if st is not None else 0
+            self._servo_stats = [time.perf_counter(), 0, 0, 0]   # начало, точек, вызовов, опустошений очереди
             self.servo_running = True
 
     def stop_servo_control(self):
@@ -587,27 +593,40 @@ class PulseRobotExt(object):
 
     last_rtd_ts = None
     real_time_count = 0
-    def servo_handler(self,target_pos):
-        if self.servo_running:
+    def servo_handler(self, target_pos):
+        """
+        Держит в очереди контроллера servo_queue_depth точек (по CYCLE_TIME_S): сколько точек ушло из очереди
+        с прошлого вызова - столько и досылается, каждая - следующий шаг сглаживателя к цели. Так скорость
+        движения не зависит от частоты этого цикла (паузы Python до ~depth*2 мс не замедляют робота),
+        а задержка от очереди - всего depth*2 мс.
+        """
+        if not self.servo_running:
+            return
+        st = self.robot_v36b.motion.realtime.get_motion_queue_status()
+        if st is None:
+            return
+        cap = 16
+        in_flight = (self._servo_sent - st.received_count) % 256        # отправлено, но ещё не принято
+        queued = (cap - st.available_slots) + in_flight
+        n = min(self.servo_queue_depth - queued, st.available_slots - in_flight - 1)
+        stats = self._servo_stats
+        stats[2] += 1
+        if queued <= 0:
+            stats[3] += 1                                               # очередь пуста - робот ждал точек
+        for _ in range(max(0, n)):
+            q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
+            if q is None:
+                break
+            self.robot_v36b.motion.realtime.servoj(q, time=CYCLE_TIME_S, units='deg')
+            self._servo_sent = (self._servo_sent + 1) % 256
+            stats[1] += 1
+        dt = time.perf_counter() - stats[0]
+        if dt > 5.0:
+            if stats[3] > 0 or stats[1] < 0.9 * dt / CYCLE_TIME_S:
+                print("servo: %.0f точек/с (нужно %.0f), цикл %.0f Гц, очередь пустела %d раз за %.0f с"
+                      % (stats[1] / dt, 1.0 / CYCLE_TIME_S, stats[2] / dt, stats[3], dt))
+            self._servo_stats = [time.perf_counter(), 0, 0, 0]
 
-            status = self.robot_v36b.motion.realtime.get_motion_queue_status()
-            
-            if status.timestamp[1] == self.last_rtd_ts:
-                #time.sleep(POLL_INTERVAL_S)
-                #return
-                pass
-            self.last_rtd_ts = status.timestamp[1]
-            self.real_time_count+=1
-            if status.available_slots>10: print(status,self.real_time_count)
-            if status.available_slots>8:
-                # не сама цель, а следующий шаг к ней с ограниченной скоростью и ускорением
-                q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
-                if q is not None:
-                    self.robot_v36b.motion.realtime.servoj(q,time=CYCLE_TIME_S,units='deg')
-                #self.robot_v36b.motion.realtime.servoj(target_pos,time=CYCLE_TIME_S,units='deg')
-                #self.robot_v36b.motion.realtime.servoj(target_pos,time=CYCLE_TIME_S,units='deg')
-            
-            
     def servo_handler_v1(self,target_pos):
         # Параметры flow-control
         
