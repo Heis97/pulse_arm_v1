@@ -101,10 +101,15 @@ class PulseRobotExt(object):
         # Контроллер в servoj ведет себя как звено первого порядка: скорость факта = (уставка - факт) / tau,
         # по логу 02.12 при gain 1600 tau = 0.32 с (1/3.1 с^-1) во всех суставах - отсюда отставание ~0.3 с.
         # Упреждение: отправляем уставку + tau * скорость уставки, тогда факт идет почти без запаздывания.
-        # Скорость берется у сглаживателя (она гладкая). tau меняется командой "ff", 0 - выключено.
+        # Скорость берется у сглаживателя и дополнительно фильтруется: в ней шум камеры (цель дрожит на 0.2-0.3 град
+        # с частотой кадров), а упреждение без фильтра его усиливает - 02.12 робот раскачивался (до 600 град/с^2).
+        # По модели на логах: tau 0.25 + фильтр 0.1 с -> отставание ~60-100 мс вместо ~300, ускорения от шума в 4 раза меньше.
+        # tau меняется командой "ff", 0 - выключено.
         self.servo_gain = 1600.0
-        self.servo_ff_tau = 0.32
-        self.servo_ff_max = 15.0     # град: предел упреждения по суставу (защита)
+        self.servo_ff_tau = 0.25
+        self.servo_ff_filter = 0.10  # с: постоянная времени фильтра скорости для упреждения (больше - спокойнее, но медленнее)
+        self.servo_ff_max = 5.0      # град: предел упреждения по суставу (защита)
+        self._servo_ff_v = None
         self._servo_cmd_last = None
         self.servo_queue_depth = 6   # точек в очереди контроллера (по CYCLE_TIME_S): задержка ~12 мс и запас на паузы цикла
         self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
@@ -658,6 +663,7 @@ class PulseRobotExt(object):
             self.servo_direct_smoother.reset(self.servo_smoother.q)
             self._servo_q_last = tuple(self.servo_smoother.q)
             self._servo_cmd_last = None
+            self._servo_ff_v = None
             self.robot_v36b.motion.realtime.set_servoj_params(gain=self.servo_gain, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
             st = self.robot_v36b.motion.realtime.get_motion_queue_status()
@@ -707,9 +713,15 @@ class PulseRobotExt(object):
             if q is None:
                 break
             self._servo_q_last = tuple(q)
-            if self.servo_ff_tau > 0 and sm.v is not None:
+            if sm.v is not None:
+                # отфильтрованная скорость уставки (считаем всегда, чтобы при включении упреждения не было скачка)
+                if self._servo_ff_v is None or len(self._servo_ff_v) != len(sm.v):
+                    self._servo_ff_v = [0.0] * len(sm.v)
+                kf = min(1.0, CYCLE_TIME_S / max(self.servo_ff_filter, 1e-6))
+                self._servo_ff_v = [vf + (vi - vf) * kf for vf, vi in zip(self._servo_ff_v, sm.v)]
+            if self.servo_ff_tau > 0 and self._servo_ff_v is not None:
                 m = self.servo_ff_max
-                q = tuple(qi + max(-m, min(m, self.servo_ff_tau * vi)) for qi, vi in zip(q, sm.v))
+                q = tuple(qi + max(-m, min(m, self.servo_ff_tau * vi)) for qi, vi in zip(q, self._servo_ff_v))
             self._servo_cmd_last = tuple(q)
             self.robot_v36b.motion.realtime.servoj(q, time=CYCLE_TIME_S, units='deg')
             self._servo_sent = (self._servo_sent + 1) % 256
