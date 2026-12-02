@@ -573,7 +573,7 @@ class PulseRobotExt(object):
         if self.controller_v3 is RobotType.pulse_v36b:
             # уставка начинает движение из текущего положения робота
             self.servo_smoother.reset(self.get_pose().angles)
-            self.robot_v36b.motion.realtime.set_servoj_params(gain=800.0, lookahead_time=0.005)            
+            self.robot_v36b.motion.realtime.set_servoj_params(gain=1600.0, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
             st = self.robot_v36b.motion.realtime.get_motion_queue_status()
             self._servo_sent = st.received_count if st is not None else 0
