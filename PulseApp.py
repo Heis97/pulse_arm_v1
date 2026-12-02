@@ -355,25 +355,31 @@ class RemoteControlThread(QtCore.QThread):
             self.do_work()
             #time.sleep(0.1)
             # Планируем следующий вызов через 1 мс
-            next_time += 0.02
+            next_time += self.loop_dt   # прием команд: 5 мс (было 20 мс - позы ждали до 20 мс)
             sleep_time = next_time - time.perf_counter()
             if sleep_time > 0:
                 time.sleep(sleep_time)   # точный сон после timeBeginPeriod(1)
             else:
                 # Если мы отстали (do_work заняла >1 мс) — переносим точку отсчёта
-                next_time = time.perf_counter() + 0.02
+                next_time = time.perf_counter() + self.loop_dt
     
+    loop_dt = 0.005          # период приема команд, с
+    angles_period = 0.02     # период отправки углов в основное ПО, с (как раньше)
+
     def do_work(self):
-        self.conn.settimeout(0.01)
+        self.conn.settimeout(0.002)
         #while True:
             #sleep(0.01)
-        mes_ang = list_to_str(self.pulse_arm.cur_angles, ", ",False) + "\n"
-        #print(mes_ang)
-        try:
-            self.send(mes_ang)
-            #print("mes_ang send")
-        except Exception as e:
-            print(f"err send: {e}")
+        t_now = time.perf_counter()
+        if t_now - getattr(self, "_t_ang", 0.0) >= self.angles_period:
+            self._t_ang = t_now
+            mes_ang = list_to_str(self.pulse_arm.cur_angles, ", ",False) + "\n"
+            #print(mes_ang)
+            try:
+                self.send(mes_ang)
+                #print("mes_ang send")
+            except Exception as e:
+                print(f"err send: {e}")
             
 
         try:
@@ -483,13 +489,24 @@ class RemoteControlThread(QtCore.QThread):
                         self.pulse_arm.servo_log_rx(data_pose)
                     except Exception:
                         pass
-                    self.servo_signal.emit(data_pose)
+                    # цель - сразу в поток servo, минуя GUI-поток Qt (в логе он задерживал позы до 60-260 мс)
+                    ct = getattr(self.pulse_app, "coords_thread", None)
+                    if ct is not None:
+                        ct.set_target_pos_servo(data_pose)
+                    else:
+                        self.servo_signal.emit(data_pose)
                 elif "direct" in liter and len_q==1:
                     # жёсткое слежение: "direct 1" - уставка servoj сразу цель (без сглаживания), "direct 0" - обычное
                     try:
                         self.pulse_arm.set_servo_direct(float(data_pose) > 0.5)
                     except ValueError:
                         print("bad direct", data_pose)
+                elif liter == "ff" and len_q==1:
+                    # упреждение под запаздывание контроллера: "ff 0.32" - постоянная времени, с; "ff 0" - выкл
+                    try:
+                        self.pulse_arm.set_servo_ff(float(data_pose))
+                    except ValueError:
+                        print("bad ff", data_pose)
                 elif "speed" in liter and len_q==1:
                     # скорость реакции в режиме servoj: "speed 0.3" - доля от максимальной (0..1)
                     try:

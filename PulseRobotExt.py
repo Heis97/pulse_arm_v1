@@ -98,6 +98,14 @@ class PulseRobotExt(object):
         self.servo_log_enabled = True
         self.servo_log_dir = "servo_logs"
         self._servo_log, self._servo_log_rx = [], []
+        # Контроллер в servoj ведет себя как звено первого порядка: скорость факта = (уставка - факт) / tau,
+        # по логу 02.12 при gain 1600 tau = 0.32 с (1/3.1 с^-1) во всех суставах - отсюда отставание ~0.3 с.
+        # Упреждение: отправляем уставку + tau * скорость уставки, тогда факт идет почти без запаздывания.
+        # Скорость берется у сглаживателя (она гладкая). tau меняется командой "ff", 0 - выключено.
+        self.servo_gain = 1600.0
+        self.servo_ff_tau = 0.32
+        self.servo_ff_max = 15.0     # град: предел упреждения по суставу (защита)
+        self._servo_cmd_last = None
         self.servo_queue_depth = 6   # точек в очереди контроллера (по CYCLE_TIME_S): задержка ~12 мс и запас на паузы цикла
         self.servo_speed = 0.3   # скорость реакции, доля от v_max (0..1), меняется командой "speed"
         if self.controller_v3 is RobotType.pulse_v3:   
@@ -599,6 +607,8 @@ class PulseRobotExt(object):
             os.makedirs(self.servo_log_dir, exist_ok=True)
             n_dir = sum(1 for r in rows if r[1])
             mode = "hard" if n_dir > 0.9 * len(rows) else ("soft" if n_dir < 0.1 * len(rows) else "mixed")
+            if self.servo_ff_tau > 0:
+                mode += "_ff%.2f" % self.servo_ff_tau
             name = os.path.join(self.servo_log_dir, "servo_%s_%s.csv" % (time.strftime("%Y%m%d_%H%M%S"), mode))
             t0 = rows[0][0]
             with open(name, "w", encoding="utf-8") as f:
@@ -618,6 +628,11 @@ class PulseRobotExt(object):
                   % (name, len(rows), rows[-1][0] - t0, mode, (" - " + why) if why else ""))
         except Exception as e:
             print("не удалось записать лог слежения:", e)
+
+    def set_servo_ff(self, tau: float):
+        """упреждение под запаздывание контроллера, с (0 - выключено)"""
+        self.servo_ff_tau = min(max(float(tau), 0.0), 1.0)
+        print("servo ff tau", self.servo_ff_tau)
 
     def set_servo_direct(self, on: bool):
         """жёсткое слежение: сглаживатель с предельными для робота скоростью и ускорением, без servo_speed"""
@@ -642,7 +657,8 @@ class PulseRobotExt(object):
             self.servo_smoother.reset(self.get_pose().angles)
             self.servo_direct_smoother.reset(self.servo_smoother.q)
             self._servo_q_last = tuple(self.servo_smoother.q)
-            self.robot_v36b.motion.realtime.set_servoj_params(gain=1600.0, lookahead_time=0.005)            
+            self._servo_cmd_last = None
+            self.robot_v36b.motion.realtime.set_servoj_params(gain=self.servo_gain, lookahead_time=0.005)            
             self.robot_v36b.motion.mode.set("realtime")
             st = self.robot_v36b.motion.realtime.get_motion_queue_status()
             self._servo_sent = st.received_count if st is not None else 0
@@ -686,20 +702,24 @@ class PulseRobotExt(object):
         if queued <= 0:
             stats[3] += 1                                               # очередь пуста - робот ждал точек
         for _ in range(max(0, n)):
-            if self.servo_direct:
-                q = self.servo_direct_smoother.step(target_pos, CYCLE_TIME_S, 1.0)
-            else:
-                q = self.servo_smoother.step(target_pos, CYCLE_TIME_S, self.servo_speed)
+            sm = self.servo_direct_smoother if self.servo_direct else self.servo_smoother
+            q = sm.step(target_pos, CYCLE_TIME_S, 1.0 if self.servo_direct else self.servo_speed)
             if q is None:
                 break
             self._servo_q_last = tuple(q)
+            if self.servo_ff_tau > 0 and sm.v is not None:
+                m = self.servo_ff_max
+                q = tuple(qi + max(-m, min(m, self.servo_ff_tau * vi)) for qi, vi in zip(q, sm.v))
+            self._servo_cmd_last = tuple(q)
             self.robot_v36b.motion.realtime.servoj(q, time=CYCLE_TIME_S, units='deg')
             self._servo_sent = (self._servo_sent + 1) % 256
             stats[1] += 1
         if self.servo_log_enabled and target_pos is not None and self._servo_q_last is not None:
             # цель, последняя отправленная уставка, фактические углы (cur_angles обновлены перед вызовом)
+            # "set" - то, что реально ушло в servoj (с упреждением)
             self._servo_log.append((t_log, int(self.servo_direct), float(self.servo_speed), int(queued), int(max(0, n)),
-                                    tuple(target_pos), self._servo_q_last, tuple(self.cur_angles)))
+                                    tuple(target_pos), self._servo_cmd_last or self._servo_q_last,
+                                    tuple(self.cur_angles)))
             if len(self._servo_log) >= 120000:                    # ~2 мин - пишем кусок, чтобы не копить
                 self.servo_log_dump("2 минуты")
         dt = time.perf_counter() - stats[0]
